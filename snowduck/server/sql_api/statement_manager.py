@@ -1,213 +1,153 @@
-"""Statement management for SQL REST API.
+"""Independent limits for statement identities and encoded SQL API results."""
 
-This module provides storage and lifecycle management for SQL statement
-execution results, with LRU eviction for memory management.
-"""
-
-from __future__ import annotations
-
-import time
-import uuid
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from threading import Lock
-from typing import Any
+from uuid import uuid4
+
+DEFAULT_RESULT_CACHE_BYTES = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class Result:
+    metadata: bytes
+    pages: tuple[bytes, ...]
+
+    @property
+    def size(self) -> int:
+        return len(self.metadata) + sum(map(len, self.pages))
+
+
+@dataclass(frozen=True)
+class Failure:
+    message: str
+    code: str = "422000"
+    sql_state: str = "42000"
+
+
+Run = Callable[[], Result | Failure | None]
 
 
 @dataclass
-class StatementResult:
-    """Stores the result of a SQL statement execution.
-
-    Attributes:
-        handle: Unique identifier for the statement
-        status: Current execution status (pending, running, success, failed, cancelled)
-        sql: The SQL statement text
-        database: Database context for execution
-        schema: Schema context for execution
-        warehouse: Warehouse context (informational in snowduck)
-        role: Role context (informational in snowduck)
-        created_on: Timestamp when statement was created (ms since epoch)
-        result_data: Raw result rows
-        result_meta: Result metadata (column types, row count, etc.)
-        num_rows: Number of rows in result
-        partition_size: Rows per partition for large results
-        error_code: Error code (on failure)
-        error_message: Error message (on failure)
-        sql_state: SQL state code (on failure)
-        stats: DML operation statistics (rows inserted/updated/deleted)
-    """
-
+class Statement:
     handle: str
-    status: str  # "pending", "running", "success", "failed", "cancelled"
+    request_id: str | None
+    identity: str
     sql: str
-    database: str | None = None
-    schema: str | None = None
-    warehouse: str | None = None
-    role: str | None = None
-    created_on: int = field(default_factory=lambda: int(time.time() * 1000))
+    retry_of: str | None
+    future: Future[None] = field(init=False)
+    retry: Run | None = None
+    error: Failure | None = None
+    result: Result | None = None
+    oversized: bool = False
 
-    # Result data (populated on success)
-    result_data: list[list[Any]] | None = None
-    result_meta: dict[str, Any] | None = None
-    num_rows: int = 0
-
-    # Partition info for large results
-    partition_size: int = 10000  # Number of rows per partition
-
-    # Error info (populated on failure)
-    error_code: str | None = None
-    error_message: str | None = None
-    sql_state: str | None = None
-
-    # DML stats
-    stats: dict[str, int] | None = None
-
-    def get_partition_count(self) -> int:
-        """Get the number of partitions for this result set."""
-        if not self.result_data:
-            return 0
-        return (len(self.result_data) + self.partition_size - 1) // self.partition_size
-
-    def get_partition(self, partition: int) -> list[list[Any]]:
-        """Get data for a specific partition.
-
-        Args:
-            partition: Zero-indexed partition number
-
-        Returns:
-            List of rows in the partition
-        """
-        if not self.result_data:
-            return []
-        start = partition * self.partition_size
-        end = start + self.partition_size
-        return self.result_data[start:end]
+    @property
+    def status(self) -> str:
+        if self.future.cancelled():
+            return "canceled"
+        if not self.future.done():
+            return "running" if self.future.running() else "queued"
+        return "failed" if self.error else "success"
 
 
 class StatementManager:
-    """Manages SQL statement execution and result storage.
-
-    Provides thread-safe storage for statement results with LRU eviction
-    to prevent unbounded memory growth.
-
-    Attributes:
-        max_statements: Maximum number of statements to retain
-    """
-
-    def __init__(self, max_statements: int = 1000) -> None:
-        """Initialize the statement manager.
-
-        Args:
-            max_statements: Maximum number of statements to store before eviction
-        """
-        self._statements: dict[str, StatementResult] = {}
-        self._order: list[str] = []
-        self._max_statements = max_statements
-        self._lock = Lock()
-
-    def create_statement(
+    def __init__(
         self,
-        sql: str,
-        database: str | None = None,
-        schema: str | None = None,
-        warehouse: str | None = None,
-        role: str | None = None,
-    ) -> StatementResult:
-        """Create a new pending statement.
-
-        Args:
-            sql: The SQL statement text
-            database: Database context
-            schema: Schema context
-            warehouse: Warehouse context (informational)
-            role: Role context (informational)
-
-        Returns:
-            New StatementResult in pending status
-        """
-        handle = str(uuid.uuid4())
-        stmt = StatementResult(
-            handle=handle,
-            status="pending",
-            sql=sql,
-            database=database,
-            schema=schema,
-            warehouse=warehouse,
-            role=role,
+        capacity: int = 128,
+        workers: int = 4,
+        *,
+        result_cache_bytes: int = DEFAULT_RESULT_CACHE_BYTES,
+    ):
+        if type(result_cache_bytes) is not int or result_cache_bytes <= 0:
+            raise ValueError("result_cache_bytes must be a positive integer")
+        self.result_cache_bytes = result_cache_bytes
+        self.retained_bytes = 0
+        self.capacity = capacity
+        self._pool = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="snowduck"
         )
+        self._jobs: dict[str, Statement] = {}
+        # A long-running statement can finish after newer statements.
+        self._completed: dict[str, Statement] = {}
+        self._lock = threading.Lock()
 
+    def _discard(self, handle: str) -> None:
+        job = self._completed.pop(handle, None)
+        if job is not None and job.result is not None:
+            self.retained_bytes -= job.result.size
+            job.result = None
+
+    def _run(self, job: Statement, run: Run) -> None:
+        # Publish before the future signals completion. The future itself must
+        # never keep row data or traceback frames alive after eviction.
+        try:
+            outcome = run()
+        except Exception:
+            outcome = Failure("Statement execution failed")
         with self._lock:
-            # Evict oldest if at capacity
-            while len(self._statements) >= self._max_statements and self._order:
-                oldest = self._order.pop(0)
-                self._statements.pop(oldest, None)
+            if isinstance(outcome, Failure):
+                job.error = outcome
+                job.retry = run
+            elif outcome is None or outcome.size > self.result_cache_bytes:
+                job.oversized = True
+            else:
+                size = outcome.size
+                while self.retained_bytes + size > self.result_cache_bytes:
+                    self._discard(next(iter(self._completed)))
+                job.result = outcome
+                self.retained_bytes += size
+                self._completed[job.handle] = job
 
-            self._statements[handle] = stmt
-            self._order.append(handle)
-
-        return stmt
-
-    def get_statement(self, handle: str) -> StatementResult | None:
-        """Get a statement by handle.
-
-        Args:
-            handle: Statement handle
-
-        Returns:
-            StatementResult if found, None otherwise
-        """
-        with self._lock:
-            return self._statements.get(handle)
-
-    def update_statement(self, stmt: StatementResult) -> None:
-        """Update a statement's status/results.
-
-        Args:
-            stmt: Statement to update
-        """
-        with self._lock:
-            self._statements[stmt.handle] = stmt
-
-    def cancel_statement(self, handle: str) -> bool:
-        """Cancel a statement.
-
-        Args:
-            handle: Statement handle
-
-        Returns:
-            True if found and cancelled, False otherwise
-        """
-        with self._lock:
-            stmt = self._statements.get(handle)
-            if stmt and stmt.status in ("pending", "running"):
-                stmt.status = "cancelled"
-                return True
-            return False
-
-    def list_statements(
+    def submit(
         self,
-        status: str | None = None,
-        limit: int = 100,
-    ) -> list[StatementResult]:
-        """List statements with optional filtering.
-
-        Args:
-            status: Filter by status
-            limit: Maximum number to return
-
-        Returns:
-            List of matching statements, most recent first
-        """
+        request_id: str | None,
+        identity: str,
+        run: Run,
+        sql: str = "",
+        *,
+        replay_only: bool = False,
+        retry_of: str | None = None,
+    ) -> Statement:
         with self._lock:
-            statements = list(self._statements.values())
+            if retry_of is not None and retry_of not in self._jobs:
+                raise KeyError(retry_of)
+            for job in self._jobs.values():
+                if retry_of is not None and job.retry_of == retry_of:
+                    return job
+                if request_id is not None and job.request_id == request_id:
+                    if job.identity != identity:
+                        raise ValueError(
+                            "Request ID is already in use for another statement"
+                        )
+                    return job
+            if replay_only:
+                raise KeyError(request_id)
+            if len(self._jobs) >= self.capacity:
+                expired = next(
+                    (key for key, job in self._jobs.items() if job.future.done()), None
+                )
+                if expired is None:
+                    raise OverflowError("All statement slots are busy")
+                self._discard(expired)
+                del self._jobs[expired]
+            handle = str(uuid4())
+            job = Statement(handle, request_id, identity, sql, retry_of)
+            job.future = self._pool.submit(self._run, job, run)
+            self._jobs[handle] = job
+            return job
 
-        if status:
-            statements = [s for s in statements if s.status == status]
+    def get(self, handle: str) -> Statement | None:
+        with self._lock:
+            return self._jobs.get(handle)
 
-        # Sort by created_on descending
-        statements.sort(key=lambda s: s.created_on, reverse=True)
+    def history(self) -> list[Statement]:
+        with self._lock:
+            return list(reversed(self._jobs.values()))
 
-        return statements[:limit]
-
-
-# Global statement manager instance
-statement_manager = StatementManager()
+    def close(self) -> None:
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
+            for handle in self._jobs:
+                self._discard(handle)
+            self._jobs.clear()

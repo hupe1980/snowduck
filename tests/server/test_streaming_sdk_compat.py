@@ -1,34 +1,4 @@
-"""Compatibility tests for Snowpipe Streaming Python SDK.
-
-These tests verify that snowduck's streaming implementation is compatible
-with the official Snowflake Snowpipe Streaming Python SDK.
-
-Test Classes:
-    TestRESTAPIContract: Tests the exact REST API format that the SDK expects.
-        These tests run without the real SDK and verify snowduck returns
-        correctly formatted responses.
-
-    TestSDKInterface: Verifies SDK class interfaces match our implementation.
-        These tests import the real SDK but don't make network calls.
-
-    TestRealSDKIntegration: Integration tests using the real SDK against snowduck.
-        Uses the SDK's InsertRows mode which sends data via HTTP - no actual S3 needed.
-        The SDK validates location_type is S3/Azure/GCS, but never connects to storage
-        for InsertRows (the default mode). snowduck returns fake S3 credentials.
-
-SDK HTTP Mode Discovery:
-    The SDK supports HTTP (non-TLS) connections via undocumented properties:
-        scheme='http' - Use HTTP instead of HTTPS
-        host='127.0.0.1' - Server hostname
-        port='8000' - Server port
-
-    Response Format Requirements:
-        /v2/streaming/hostname - Returns plain text string, not JSON
-        /oauth/token - Returns plain text JWT token, not JSON object
-        Other endpoints - Standard JSON responses
-
-Reference: https://docs.snowflake.com/en/user-guide/snowpipe-streaming-sdk-python/reference/latest/index
-"""
+"""Check the REST contract and run the Snowpipe Streaming SDK in HTTP InsertRows mode."""
 
 from __future__ import annotations
 
@@ -41,13 +11,8 @@ import pytest
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-# ============================================================================
-# Check for dependencies
-# ============================================================================
-
 # Check for server dependencies
 try:
-    from snowduck.server.channel_manager import ChannelManager
     from starlette.testclient import TestClient as _TestClient
 
     from snowduck.server import app as _app
@@ -57,7 +22,6 @@ except ImportError:
     HAS_SERVER_DEPS = False
     _TestClient = None
     _app = None
-    ChannelManager = None
 
 # Check for real Snowpipe Streaming SDK
 try:
@@ -111,27 +75,15 @@ z2ZcMxxlHIF7JC/CHjk319IVK7ltDjYk0Qxw/LVFHGd6ME5SP9vV66pIpbrhZGvG
 -----END PRIVATE KEY-----"""
 
 
-# ============================================================================
-# Fixtures
-# ============================================================================
-
-
 @pytest.fixture
-def reset_channel_manager() -> "Iterator[None]":
-    """Reset the channel manager for each test."""
+def test_client() -> "Iterator[Any]":
+    """Create a test client with an isolated channel manager."""
     if not HAS_SERVER_DEPS:
         pytest.skip("Server dependencies not installed")
 
-    from snowduck.server import streaming
+    from snowduck.server import create_app
 
-    streaming.channel_manager = ChannelManager()
-    yield
-
-
-@pytest.fixture
-def test_client(reset_channel_manager: None) -> "Iterator[Any]":
-    """Create a test client for REST API tests."""
-    with _TestClient(_app) as client:
+    with _TestClient(create_app()) as client:
         yield client
 
 
@@ -285,18 +237,18 @@ class TestRESTAPIContract:
         assert "channel_status" in data
 
         status = data["channel_status"]
-        # Verify all ChannelStatus fields the SDK expects
+        # Check the wire fields here and the Python properties in the SDK tests.
         assert "database_name" in status
         assert "schema_name" in status
         assert "pipe_name" in status
         assert "channel_name" in status
-        assert "channel_status_code" in status  # Required by Rust SDK
-        assert "status_code" in status  # Python SDK property name
+        assert data["status_code"] == 0
+        assert status["channel_status_code"] == "ACTIVE"
         assert "created_on_ms" in status
         assert "rows_inserted" in status
         assert "rows_parsed" in status
         assert "rows_error_count" in status
-        assert "last_refreshed_on_ms" in status  # SDK requires this
+        assert status["last_committed_offset_token"] is None
 
     def test_bulk_channel_status_response_format(self, test_client: Any) -> None:
         """Verify bulk-channel-status returns expected format for SDK."""
@@ -415,7 +367,7 @@ class TestRESTAPIContract:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["channel_status"]["latest_committed_offset_token"] == "my_offset"
+        assert data["channel_status"]["last_committed_offset_token"] == "my_offset"
 
     def test_drop_nonexistent_channel_returns_404(self, test_client: Any) -> None:
         """Verify 404 for non-existent channel."""
@@ -562,29 +514,8 @@ class TestRealSDKIntegration:
         finally:
             client.close()
 
-    @pytest.mark.xfail(
-        reason="Python SDK v1.1.2 Rust core limitation: SfChannelStatus struct doesn't parse offset_token fields. "
-        "Inspecting _python_ffi.abi3.so shows SfChannelStatus has 14 fields but NO offset_token variant. "
-        "Server returns correct data (offset_token, persisted_offset_token, latest_committed_offset_token) "
-        "but SDK ignores all of them. This is a Snowflake SDK design/bug, not a snowduck issue."
-    )
     def test_sdk_get_channel_status(self, server_url: str) -> None:
-        """Test getting channel status with real SDK.
-
-        This test verifies offset_token round-trip:
-        1. Open channel with offset_token="initial_offset"
-        2. Call get_channel_status()
-        3. Expect latest_committed_offset_token == "initial_offset"
-
-        Known SDK limitation: Python SDK's Rust core (SfChannelStatus struct)
-        doesn't include offset token fields in its JSON parsing definition.
-        The Python ChannelStatus class HAS the attribute, but it's always None.
-
-        Verified by:
-        - Binary inspection of _python_ffi.abi3.so with `strings | grep SfChannelStatus`
-        - HTTP trace showing server returns correct offset_token values
-        - Testing with data insertion confirms SDK never populates the field
-        """
+        """Read an initial offset back through the SDK."""
         client = SDKClient(
             client_name="status_test",
             db_name="DB",
@@ -635,51 +566,24 @@ class TestRealSDKIntegration:
             statuses = client.get_channel_statuses(["to_drop"])
             assert "to_drop" in statuses
 
-            # Verify channel exists on server directly
-            resp = requests.post(
-                f"{server_url}/v2/streaming/databases/DB/schemas/SCHEMA/pipes/PIPE:bulk-channel-status",
-                json={"channel_names": ["to_drop"]},
-                timeout=5,
-            )
-            assert resp.status_code == 200
-            data = resp.json()
-            # Server should return 1 channel in the channels list
-            assert len(data.get("channels", [])) == 1
+            # Query the server directly because the SDK caches channel status.
+            def server_statuses() -> dict[str, Any]:
+                response = requests.post(
+                    f"{server_url}/v2/streaming/databases/DB/schemas/SCHEMA/pipes/PIPE:bulk-channel-status",
+                    json={"channel_names": ["to_drop"]},
+                    timeout=5,
+                )
+                assert response.status_code == 200
+                return response.json()["channel_statuses"]
 
-            # Drop via SDK client
+            assert set(server_statuses()) == {"to_drop"}
             client.drop_channel("to_drop")
-
-            # SDK caches locally so get_channel_statuses may still return the channel.
-            # Instead, verify the server actually dropped the channel by making a direct API call.
-            resp = requests.post(
-                f"{server_url}/v2/streaming/databases/DB/schemas/SCHEMA/pipes/PIPE:bulk-channel-status",
-                json={"channel_names": ["to_drop"]},
-                timeout=5,
-            )
-            assert resp.status_code == 200
-            data = resp.json()
-            # Server should return empty channels list after drop
-            assert len(data.get("channels", [])) == 0, (
-                f"Channel should be dropped on server, got: {data}"
-            )
+            assert server_statuses() == {}
         finally:
             client.close()
 
-    @pytest.mark.xfail(
-        reason="Python SDK v1.1.2 Rust core limitation: SfChannelStatus struct doesn't parse offset_token. "
-        "get_latest_committed_offset_tokens() internally calls get_channel_statuses() which returns None. "
-        "Same root cause as test_sdk_get_channel_status - SDK design issue, not snowduck."
-    )
     def test_sdk_multi_channel_workflow(self, server_url: str) -> None:
-        """Test multi-channel workflow matching real SDK usage.
-
-        This test exercises the bulk offset token retrieval API which is
-        critical for Kafka connector usage patterns.
-
-        Known SDK limitation: Same as test_sdk_get_channel_status - the Rust
-        SfChannelStatus struct doesn't include offset_token fields, so
-        get_latest_committed_offset_tokens() always returns {channel: None}.
-        """
+        """Read offsets for several channels in a single SDK call."""
         client = SDKClient(
             client_name="multi_test",
             db_name="DB",

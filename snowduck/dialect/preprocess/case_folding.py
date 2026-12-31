@@ -24,7 +24,17 @@ def preprocess_case_folding(
     expression: exp.Expression, context: DialectContext
 ) -> exp.Expression:
     """Upper-case every unquoted identifier."""
-    if isinstance(expression, exp.Identifier) and not expression.quoted:
+    if not isinstance(expression, exp.Identifier):
+        return expression
+    # SQLGlot represents the keys in {'temperature': 0} as identifiers.
+    # They are case-sensitive object keys, not column references.
+    if (
+        isinstance(expression.parent, exp.PropertyEQ)
+        and expression.arg_key == "this"
+        and isinstance(expression.parent.parent, exp.Struct)
+    ):
+        return exp.Literal.string(expression.name)
+    if not expression.quoted:
         name = expression.this
         if isinstance(name, str):
             expression.set("this", name.upper())

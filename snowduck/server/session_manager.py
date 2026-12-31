@@ -22,17 +22,14 @@ class SessionManager:
 
     def delete_session(self, token: str) -> None:
         """Deletes a session by token and closes the connection."""
-        if token in self._sessions:
-            conn = self._sessions[token]
-            try:
-                # Connection might not expose close directly if not wrapped, but our Connection does
-                if hasattr(conn, "close"):
-                    conn.close()
-            except Exception:
-                pass
-            del self._sessions[token]
-            if token in self._locks:
-                del self._locks[token]
+        connection = self._sessions.pop(token, None)
+        self._locks.pop(token, None)
+        if connection is not None:
+            connection.close()
+
+    def close(self) -> None:
+        for token in list(self._sessions):
+            self.delete_session(token)
 
     def session_exists(self, token: str) -> bool:
         """Checks if a session exists for the given token."""

@@ -1,20 +1,22 @@
 """Test Snowflake ARRAY function emulation."""
 
+import json
+
 
 def test_array_construct_basic(conn):
     """Test ARRAY_CONSTRUCT with literal values."""
     cur = conn.cursor()
     cur.execute("SELECT ARRAY_CONSTRUCT(1, 2, 3, 4, 5)")
     result = cur.fetchone()[0]
-    assert result == [1, 2, 3, 4, 5]
+    assert json.loads(result) == [1, 2, 3, 4, 5]
 
 
-def test_array_construct_mixed_types(conn):
-    """Test ARRAY_CONSTRUCT with mixed types."""
+def test_array_construct_strings(conn):
+    """String elements retain their JSON type."""
     cur = conn.cursor()
     cur.execute("SELECT ARRAY_CONSTRUCT('a', 'b', 'c')")
     result = cur.fetchone()[0]
-    assert result == ["a", "b", "c"]
+    assert json.loads(result) == ["a", "b", "c"]
 
 
 def test_array_construct_from_columns(conn):
@@ -28,8 +30,8 @@ def test_array_construct_from_columns(conn):
     cur.execute("SELECT ARRAY_CONSTRUCT(a, b, c) FROM data ORDER BY a")
     results = cur.fetchall()
 
-    assert results[0][0] == [1, 2, 3]
-    assert results[1][0] == [4, 5, 6]
+    assert json.loads(results[0][0]) == [1, 2, 3]
+    assert json.loads(results[1][0]) == [4, 5, 6]
 
 
 def test_array_size(conn):
@@ -61,7 +63,7 @@ def test_array_slice(conn):
     cur = conn.cursor()
     cur.execute("SELECT ARRAY_SLICE(ARRAY_CONSTRUCT(1, 2, 3, 4, 5), 1, 3)")
     result = cur.fetchone()[0]
-    assert result == [2, 3, 4]  # DuckDB uses 0-based indexing internally
+    assert result == "[2,3]"
 
 
 def test_array_to_string(conn):
@@ -104,7 +106,7 @@ def test_array_null_handling(conn):
     cur = conn.cursor()
     cur.execute("SELECT ARRAY_CONSTRUCT(1, NULL, 3)")
     result = cur.fetchone()[0]
-    assert result == [1, None, 3]
+    assert json.loads(result) == [1, None, 3]
 
     cur.execute("SELECT ARRAY_SIZE(NULL)")
     result = cur.fetchone()[0]
@@ -125,7 +127,7 @@ def test_get_array_element(conn):
     cur = conn.cursor()
     cur.execute("SELECT GET(ARRAY_CONSTRUCT('a', 'b', 'c'), 1)")
     result = cur.fetchone()[0]
-    assert result == "b"  # 0-based indexing
+    assert result == '"b"'
 
 
 def test_array_compact(conn):
@@ -133,7 +135,7 @@ def test_array_compact(conn):
     cur = conn.cursor()
     cur.execute("SELECT ARRAY_COMPACT(ARRAY_CONSTRUCT(1, NULL, 2, NULL, 3))")
     result = cur.fetchone()[0]
-    assert result == [1, 2, 3]
+    assert result == "[1,2,3]"
 
 
 def test_array_distinct(conn):
@@ -141,7 +143,7 @@ def test_array_distinct(conn):
     cur = conn.cursor()
     cur.execute("SELECT ARRAY_DISTINCT(ARRAY_CONSTRUCT(1, 2, 2, 3, 3, 3))")
     result = cur.fetchone()[0]
-    assert sorted(result) == [1, 2, 3]
+    assert sorted(json.loads(result)) == [1, 2, 3]
 
 
 def test_array_intersection(conn):
@@ -154,7 +156,7 @@ def test_array_intersection(conn):
         )
     """)
     result = cur.fetchone()[0]
-    assert sorted(result) == [3, 4]
+    assert sorted(json.loads(result)) == [3, 4]
 
 
 def test_array_flatten_simple(conn):
@@ -191,3 +193,8 @@ def test_array_in_where_clause(conn):
     """)
     results = cur.fetchall()
     assert [r[0] for r in results] == [1, 2]
+
+
+def test_array_flatten_preserves_nested_lists(cursor):
+    query = "SELECT ARRAY_FLATTEN(ARRAY_CONSTRUCT(ARRAY_CONSTRUCT(1,2), ARRAY_CONSTRUCT(3)))"
+    assert cursor.execute(query).fetchone() == ([1, 2, 3],)

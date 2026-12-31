@@ -1,23 +1,11 @@
-"""Coercion of ARRAY arguments for DuckDB's list functions.
+"""Keep array elements typed until an operation needs a specific representation.
 
-SnowDuck models Snowflake's ``ARRAY`` as DuckDB ``JSON``, because Snowflake
-arrays are heterogeneous and DuckDB lists are not. DuckDB's list functions,
-however, only accept a real ``T[]``, so every array function applied to a
-*stored* ``ARRAY`` column failed to bind:
-
-    CREATE TABLE t (tags ARRAY);
-    SELECT ARRAY_SIZE(tags) FROM t;
-    -- Binder Error: No function matches 'array_length(JSON)'
-
-This pass inserts the cast that makes those calls bind. ``CAST(x AS JSON[])``
-turns both a JSON array and a native list into a list, so it works whichever
-form the argument arrived in.
-
-An argument that is *statically* a list already - an array literal or
-``ARRAY_CONSTRUCT(...)`` - is left alone, so its elements keep their own types
-instead of each becoming a JSON value.
+Stored arrays use JSON. DuckDB aggregates need a numeric or text list, while
+GET, slicing and membership need JSON elements that distinguish SQL NULL
+from a present JSON null. Encode constructors at the result boundary.
 """
 
+from snowflake.connector.errors import ProgrammingError
 from sqlglot import exp
 
 from ..context import DialectContext
@@ -26,41 +14,35 @@ _JSON_LIST = exp.DataType.build("JSON[]")
 _DOUBLE_LIST = exp.DataType.build("DOUBLE[]")
 _TEXT_LIST = exp.DataType.build("VARCHAR[]")
 
-# Array functions, and which of their arguments hold an array. sqlglot
-# normalises these so `this` is the array whatever order Snowflake wrote the
-# call in; `expression`/`expressions` are named only where a second array is
-# involved.
-_ARRAY_ARGS: dict[type[exp.Expression], tuple[str, ...]] = {
-    exp.ArrayAppend: ("this",),
-    exp.ArrayCompact: ("this",),
-    exp.ArrayConcat: ("this", "expressions"),
-    exp.ArrayContains: ("this",),
-    exp.ArrayDistinct: ("this",),
-    exp.ArrayExcept: ("this", "expression"),
-    exp.ArrayIntersect: ("expressions",),
-    exp.ArrayOverlaps: ("this", "expression"),
-    exp.ArrayPosition: ("this",),
-    exp.ArrayPrepend: ("this",),
-    exp.ArrayReverse: ("this",),
-    exp.ArraySize: ("this",),
-    exp.ArraySlice: ("this",),
-    exp.Flatten: ("this",),
-    exp.GetExtract: ("this",),
-    exp.SortArray: ("this",),
-}
-
-# Numeric aggregations: the elements must come back as numbers rather than
-# JSON text, or MIN/MAX would compare lexicographically and rank '10' below '2'.
-_NUMERIC_ARRAY_ARGS: dict[type[exp.Expression], tuple[str, ...]] = {
-    exp.ArrayMax: ("this",),
-    exp.ArrayMin: ("this",),
-    exp.ArraySum: ("this",),
-}
-
-# ARRAY_TO_STRING joins the element *values*, so its elements must come back as
-# plain text rather than JSON - otherwise every string would keep its quotes.
-_TEXT_ARRAY_ARGS: dict[type[exp.Expression], tuple[str, ...]] = {
-    exp.ArrayToString: ("this",),
+# These operations consume JSON elements directly in the bottom-up pass.
+ARRAY_TRANSFORMS = (
+    exp.ArrayAppend,
+    exp.ArrayCompact,
+    exp.ArrayConcat,
+    exp.ArrayDistinct,
+    exp.ArrayExcept,
+    exp.ArrayIntersect,
+    exp.ArrayPrepend,
+    exp.ArrayReverse,
+    exp.ArraySlice,
+    exp.ArraySort,
+)
+ELEMENT_OPERATIONS = (
+    *ARRAY_TRANSFORMS,
+    exp.ArrayContains,
+    exp.ArrayOverlaps,
+    exp.ArrayPosition,
+    exp.GetExtract,
+)
+# DuckDB numeric reductions must compare numbers, while joins need unquoted
+# text. Only these consumers still require a physical list cast.
+_LIST_TARGETS: dict[type[exp.Expression], exp.DataType] = {
+    exp.ArraySize: _JSON_LIST,
+    exp.Flatten: _JSON_LIST,
+    exp.ArrayMax: _DOUBLE_LIST,
+    exp.ArrayMin: _DOUBLE_LIST,
+    exp.ArraySum: _DOUBLE_LIST,
+    exp.ArrayToString: _TEXT_LIST,
 }
 
 
@@ -77,25 +59,22 @@ def _is_mixed_literal_array(array: exp.Array) -> bool:
             kinds.add("string" if item.is_string else "number")
         elif isinstance(item, exp.Boolean):
             kinds.add("boolean")
+        elif isinstance(
+            item,
+            (
+                exp.Placeholder,
+                exp.ParseJSON,
+                exp.ToVariant,
+                exp.GetExtract,
+                exp.JSONExtract,
+            ),
+        ):
+            return True
+        elif isinstance(item, exp.Cast) and item.to.this == exp.DataType.Type.VARIANT:
+            return True
+        elif isinstance(item, exp.Column):
+            kinds.add("column")
     return len(kinds) > 1
-
-
-# Functions that search an array for a value: the value must be converted to
-# JSON alongside the array.
-_SEARCH_VALUE_ARGS: dict[type[exp.Expression], str] = {
-    exp.ArrayContains: "expression",
-    exp.ArrayPosition: "expression",
-}
-
-
-def _jsonify_arg(node: exp.Expression, key: str) -> None:
-    value = node.args.get(key)
-    if isinstance(value, exp.Expression) and not (
-        isinstance(value, exp.Anonymous)
-        and isinstance(value.this, str)
-        and value.this.lower() == "to_json"
-    ):
-        node.set(key, exp.Anonymous(this="to_json", expressions=[value.copy()]))
 
 
 def _needs_coercion(value: object) -> bool:
@@ -116,12 +95,6 @@ def _needs_coercion(value: object) -> bool:
     return True
 
 
-def _is_member_lookup(node: exp.GetExtract) -> bool:
-    """True for `GET(object, 'key')` rather than `GET(array, index)`."""
-    key = node.expression
-    return isinstance(key, exp.Literal) and key.is_string
-
-
 def _as_list(value: exp.Expression, target: exp.DataType) -> exp.Expression:
     """Cast an array argument to a DuckDB list.
 
@@ -135,57 +108,179 @@ def _as_list(value: exp.Expression, target: exp.DataType) -> exp.Expression:
     return exp.Cast(this=source, to=target.copy())
 
 
-def _coerce_arg(node: exp.Expression, key: str, target: exp.DataType) -> None:
-    value = node.args.get(key)
+def _consumed_as_list(node: exp.Expression) -> bool:
+    """Keep SQL NULL intact until an element operation has selected its result."""
+    parent = node.parent
+    while isinstance(parent, exp.Paren):
+        parent = parent.parent
+    return isinstance(parent, ELEMENT_OPERATIONS) or type(parent) in _LIST_TARGETS
 
-    if isinstance(value, list):
-        if any(_needs_coercion(item) for item in value):
-            node.set(
-                key,
-                [
-                    _as_list(item, target) if _needs_coercion(item) else item
-                    for item in value
-                ],
-            )
-        return
 
-    if _needs_coercion(value) and isinstance(value, exp.Expression):
-        node.set(key, _as_list(value, target))
+def _writes_array(node: exp.Expression) -> bool:
+    """Detect writes through CTEs, derived tables and conditional projections."""
+    boundary = node.find_ancestor(
+        exp.Insert,
+        exp.Update,
+        exp.Create,
+        exp.Merge,
+        exp.Where,
+        exp.Having,
+        exp.Qualify,
+        exp.Is,
+    )
+    return isinstance(boundary, (exp.Insert, exp.Update, exp.Create, exp.Merge))
 
 
 def preprocess_arrays(
     expression: exp.Expression, context: DialectContext
 ) -> exp.Expression:
     """Cast ARRAY arguments so DuckDB's list functions accept them."""
-    if isinstance(expression, exp.Array) and _is_mixed_literal_array(expression):
+    if isinstance(expression, exp.Array):
+        if _writes_array(expression) or _consumed_as_list(expression):
+            # The bottom-up pass handles nested arrays before their container.
+            return expression
+        # Encode projections in the engine. A native list would coerce mixed
+        # columns and lose the JSON number type for decimal elements on the wire.
+        parent = expression.parent
+        if isinstance(parent, exp.Alias):
+            parent = parent.parent
+        if isinstance(parent, exp.Select):
+            return _call("json_array", *expression.expressions)
+        if not _is_mixed_literal_array(expression):
+            return expression
         # Build JSON directly rather than a list literal, which cannot hold
         # elements of different types.
         return exp.Anonymous(this="json_array", expressions=expression.expressions)
 
-    if isinstance(expression, exp.GetExtract) and _is_member_lookup(expression):
-        # GET(object, 'key') is not an array operation, so coercing its subject
-        # to a list would turn the object into a one-element array.
-        return expression
-
-    for table, target in (
-        (_ARRAY_ARGS, _JSON_LIST),
-        (_NUMERIC_ARRAY_ARGS, _DOUBLE_LIST),
-        (_TEXT_ARRAY_ARGS, _TEXT_LIST),
-    ):
-        keys = table.get(type(expression))
-        if keys is None:
-            continue
-
-        coerced = any(_needs_coercion(expression.args.get(key)) for key in keys)
-        for key in keys:
-            _coerce_arg(expression, key, target)
-
-        if coerced and type(expression) in _SEARCH_VALUE_ARGS:
-            # The array's elements are now JSON values, so the value being
-            # searched for has to be one too - otherwise DuckDB tries to read
-            # a bare string as JSON and fails on "Malformed JSON".
-            _jsonify_arg(expression, _SEARCH_VALUE_ARGS[type(expression)])
-
-        return expression
-
+    target = _LIST_TARGETS.get(type(expression))
+    if target is not None and _needs_coercion(expression.this):
+        expression.set("this", _as_list(expression.this, target))
     return expression
+
+
+def _call(name: str, *args: exp.Expr) -> exp.Anonymous:
+    return exp.Anonymous(this=name, expressions=list(args))
+
+
+_ELEMENT_LISTS = {
+    "_snowduck_slice",
+    "_snowduck_compact",
+    "_snowduck_sort",
+    "_snowduck_cat",
+    "_snowduck_append",
+    "_snowduck_prepend",
+    "_snowduck_distinct",
+    "_snowduck_bag",
+    "list_reverse",
+}
+
+
+def _elements(value: exp.Expr) -> exp.Expression:
+    """Keep SQL NULL separate from the JSON value null in constructor arguments."""
+    value = value.unnest()
+    if isinstance(value, exp.Array):
+        return _call(
+            "list_value", *(_call("to_json", item) for item in value.expressions)
+        )
+    if isinstance(value, exp.Anonymous) and value.name.lower() in _ELEMENT_LISTS:
+        return value
+    # A wildcard extraction retains JSON null, unlike CAST(raw AS JSON[]).
+    # With a constant SQL NULL DuckDB infers JSON, so declare the list type.
+    items = _call("json_extract", _call("to_json", value), exp.Literal.string("$[*]"))
+    return exp.Cast(this=items, to=_JSON_LIST.copy())
+
+
+def _transform_list(node: exp.Expression) -> exp.Expression:
+    items = _elements(
+        node.expressions[0] if isinstance(node, exp.ArrayIntersect) else node.this
+    )
+    if isinstance(node, exp.ArrayIntersect):
+        call = _call(
+            "_snowduck_bag", items, _elements(node.expressions[1]), exp.false()
+        )
+    elif isinstance(node, exp.ArrayExcept):
+        call = _call("_snowduck_bag", items, _elements(node.expression), exp.true())
+    elif isinstance(node, exp.ArrayDistinct):
+        call = _call("_snowduck_distinct", items)
+    elif isinstance(node, exp.ArrayReverse):
+        call = _call("list_reverse", items)
+    elif isinstance(node, (exp.ArrayAppend, exp.ArrayPrepend)):
+        name = (
+            "_snowduck_append"
+            if isinstance(node, exp.ArrayAppend)
+            else "_snowduck_prepend"
+        )
+        call = _call(name, items, _call("to_json", node.expression))
+    elif isinstance(node, exp.ArraySlice):
+        call = _call("_snowduck_slice", items, node.args["start"], node.args["end"])
+    elif isinstance(node, exp.ArrayCompact):
+        call = _call("_snowduck_compact", items)
+    elif isinstance(node, exp.ArrayConcat):
+        if len(node.expressions) != 1:
+            raise ValueError("ARRAY_CAT expects two arrays")
+        call = _call("_snowduck_cat", items, _elements(node.expressions[0]))
+    else:
+        asc = node.args.get("asc")
+        first = node.args.get("nulls_first")
+        if not all(arg is None or isinstance(arg, exp.Boolean) for arg in (asc, first)):
+            raise ValueError("ARRAY_SORT requires literal boolean options")
+        direction = "ASC" if asc is None or asc.this else "DESC"
+        placement = "NULLS FIRST" if first is not None and first.this else "NULLS LAST"
+        call = _call(
+            "_snowduck_sort",
+            items,
+            exp.Literal.string(direction),
+            exp.Literal.string(placement),
+        )
+    if _consumed_as_list(node):
+        return call
+    return _call("_snowduck_store_array" if _writes_array(node) else "to_json", call)
+
+
+def array_aggregate(node: exp.Expr) -> exp.ArrayAgg | None:
+    if isinstance(node, exp.Window):
+        node = node.this
+    if isinstance(node, exp.WithinGroup):
+        node = node.this
+    return node if isinstance(node, exp.ArrayAgg) else None
+
+
+def lower_element_operation(node: exp.Expression) -> exp.Expression:
+    """All arguments stay in the original order, including qmark placeholders."""
+    if isinstance(node, exp.Array):
+        if _writes_array(node) and not _consumed_as_list(node):
+            return _call("_snowduck_store_array", _elements(node))
+        return node
+    if isinstance(node, exp.ArrayContains):
+        if isinstance(node.expression, exp.Literal) and node.expression.is_string:
+            raise ProgrammingError(
+                msg="ARRAY_CONTAINS requires a VARIANT search value. Use TO_VARIANT(value).",
+                errno=1044,
+                sqlstate="42P13",
+            )
+        return _call("_snowduck_contains", node.expression, _elements(node.this))
+    if isinstance(node, exp.ArrayPosition):
+        return _call("_snowduck_position", node.expression, _elements(node.this))
+    if isinstance(node, exp.ArrayOverlaps):
+        return _call(
+            "_snowduck_overlap", _elements(node.this), _elements(node.expression)
+        )
+    if isinstance(node, ARRAY_TRANSFORMS):
+        return _transform_list(node)
+    if (agg := array_aggregate(node)) is not None:
+        if isinstance(node.parent, (exp.WithinGroup, exp.Window)) or not agg.args.get(
+            "nulls_excluded"
+        ):
+            return node
+        # A generated FILTER can evaluate the operand twice. Filter the list
+        # once, after ordering and window evaluation, retaining JSON null.
+        agg.set("nulls_excluded", False)
+        return _call("_snowduck_array_agg", node.copy())
+    if isinstance(node, exp.GetExtract):
+        source = node.this.unnest()
+        if isinstance(source, exp.Array) or (
+            isinstance(source, exp.Anonymous) and source.name.lower() in _ELEMENT_LISTS
+        ):
+            return _call("_snowduck_element", _elements(node.this), node.expression)
+        return _call("_snowduck_get", _call("to_json", node.this), node.expression)
+    return node

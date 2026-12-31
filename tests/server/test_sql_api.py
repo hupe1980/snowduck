@@ -27,7 +27,10 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 def test_client():
     """Create a test client for the SQL API."""
-    return _TestClient(_app)
+    from snowduck.server import create_app
+
+    with _TestClient(create_app()) as client:
+        yield client
 
 
 class TestSQLAPI:
@@ -152,7 +155,13 @@ class TestSQLAPI:
         # Cancel it
         cancel_response = test_client.post(f"/api/v2/statements/{handle}/cancel")
 
-        assert cancel_response.status_code == 200
+        # A fast SELECT can already be running or finished.
+        assert cancel_response.status_code in (200, 409)
+        if cancel_response.status_code == 409:
+            assert test_client.get(f"/api/v2/statements/{handle}").status_code in (
+                200,
+                202,
+            )
         data = cancel_response.json()
         assert data["statementHandle"] == handle
 
@@ -395,9 +404,7 @@ class TestSQLAPI:
         # Request partition 999 (invalid)
         response = test_client.get(f"/api/v2/statements/{handle}?partition=999")
 
-        # Should return error or handle gracefully
-        # For small result sets (1 partition), partition 999 would be invalid
-        assert response.status_code in (200, 422)  # Allow either response
+        assert response.status_code == 422
 
     def test_retry_statement_success(self, test_client) -> None:
         """Test retrying a failed statement."""

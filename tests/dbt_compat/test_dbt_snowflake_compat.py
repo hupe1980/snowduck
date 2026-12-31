@@ -1,20 +1,4 @@
-"""Compatibility tests for dbt-snowflake adapter.
-
-These tests verify that snowduck works correctly with dbt-snowflake, enabling
-dbt projects to use DuckDB for local development and testing.
-
-Test Categories:
-    TestDBTConnectorCompatibility: Tests cursor/connection properties dbt relies on
-    TestDBTQueryExecution: Tests SQL execution patterns used by dbt
-    TestDBTServerIntegration: Integration tests with snowduck server
-
-Requirements:
-    pip install dbt-snowflake
-
-Reference:
-    https://github.com/dbt-labs/dbt-adapters/tree/main/dbt-snowflake
-    https://docs.getdbt.com/docs/profile-snowflake
-"""
+"""Exercise the dbt-snowflake adapter against patched and HTTP connections."""
 
 from __future__ import annotations
 
@@ -27,10 +11,6 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-# ============================================================================
-# Check for dependencies
-# ============================================================================
 
 # Check for dbt-snowflake
 try:
@@ -67,11 +47,6 @@ try:
 except ImportError:
     HAS_CONNECTOR = False
     Connector = None
-
-
-# ============================================================================
-# Test fixtures
-# ============================================================================
 
 
 @pytest.fixture
@@ -129,11 +104,6 @@ def live_server():
 
     server.should_exit = True
     thread.join(timeout=5)
-
-
-# ============================================================================
-# Snowduck Connector Compatibility Tests
-# ============================================================================
 
 
 @pytest.mark.skipif(not HAS_CONNECTOR, reason="snowduck connector not installed")
@@ -600,10 +570,6 @@ class TestDBTErrorHandling:
             # Error should have sfqid attribute
             assert hasattr(e, "sfqid")
 
-
-# ============================================================================
-# Relation listing - the exact queries and columns dbt-snowflake indexes into
-# ============================================================================
 
 try:
     import agate

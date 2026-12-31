@@ -1,69 +1,100 @@
+"""One DuckDB instance, with an independent transaction per client."""
+
+from __future__ import annotations
+
+import threading
+from contextlib import AbstractContextManager
+from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 import duckdb
-from duckdb import DuckDBPyConnection
 
+from ..ai import AIFunctions, check_storage, register_ai
+from ..helper import sql_literal
 from ..info_schema import InfoSchemaManager
 from ..macros import register_macros
 from .connection import Connection
 
 
-class Connector:
-    def __init__(self, timezone: str = "UTC", db_file: str = ":memory:"):
-        """
-        Initializes the SnowDuck connector factory.
+class Connector(AbstractContextManager["Connector"]):
+    """Own a local database shared by connections created with connect()."""
 
-        Args:
-            timezone: The default timezone to set for connections.
-            db_file: The DuckDB database file to use. Defaults to ':memory:' (transient).
-                     Set to a file path to enable persistence across sessions.
-        """
-        self._timezone = timezone
-        self._db_file = db_file
-
-        # Create a shared DuckDB connection for all connections within this Connector
-        # This matches Snowflake behavior where connections in the same session share state
-        self._duck_conn: DuckDBPyConnection | None = duckdb.connect(
-            database=self._db_file
-        )
-        self._duck_conn.execute(f"SET GLOBAL TimeZone = '{self._timezone}'")
-
-        # Register Snowflake-compatible macros once
-        register_macros(self._duck_conn)
-
-        # Create shared InfoSchemaManager
-        self._info_schema_manager = InfoSchemaManager(
-            duck_conn=self._duck_conn, storage=self._db_file
-        )
+    def __init__(
+        self,
+        timezone: str = "UTC",
+        db_file: str = ":memory:",
+        *,
+        ai_functions: AIFunctions | None = None,
+    ):
+        check_storage(db_file, ai_functions)
+        self._lock = threading.RLock()
+        self._closed = False
+        storage = str(Path(db_file).absolute()) if db_file != ":memory:" else db_file
+        self._duck_conn = duckdb.connect(storage)
+        try:
+            self._duck_conn.execute(f"SET TimeZone = {sql_literal(timezone)}")
+            register_macros(self._duck_conn)
+            if ai_functions:
+                register_ai(self._duck_conn, ai_functions)
+            self._info_schema_manager = InfoSchemaManager(
+                self._duck_conn, storage=storage
+            )
+            self._timezone = timezone
+        except BaseException:
+            self._duck_conn.close()
+            raise
 
     def connect(
-        self,
-        database: str | None = None,
-        schema: str | None = None,
-        **kwargs: Any,
+        self, database: str | None = None, schema: str | None = None, **kwargs: Any
     ) -> Connection:
-        """
-        Create a new connection that shares the underlying DuckDB instance.
-
-        All connections within the same Connector share database state,
-        matching Snowflake's session behavior.
-        """
-        if self._duck_conn is None:
-            raise RuntimeError("Connector is closed")
-
-        return Connection(
-            duck_conn=self._duck_conn,
-            info_schema_manager=self._info_schema_manager,
-            database=database,
-            schema=schema,
-            owns_duck_conn=False,  # Connector owns the DuckDB conn, not Connection
-            **kwargs,
-        )
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Connector is closed")
+            session = self._duck_conn.cursor()
+            try:
+                session.execute(f"SET TimeZone = {sql_literal(self._timezone)}")
+                return Connection(
+                    session,
+                    self._info_schema_manager.for_session(session),
+                    database=database,
+                    schema=schema,
+                    default_timezone=self._timezone,
+                    owns_duck_conn=True,
+                    **kwargs,
+                )
+            except BaseException:
+                session.close()
+                raise
 
     def close(self) -> None:
-        """
-        Close the shared DuckDB connection.
-        """
-        if self._duck_conn:
+        with self._lock:
+            self._closed = True
             self._duck_conn.close()
-            self._duck_conn = None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+
+def connect(
+    db_file: str = ":memory:",
+    *,
+    ai_functions: AIFunctions | None = None,
+    database: str | None = None,
+    schema: str | None = None,
+    **kwargs: Any,
+) -> Connection:
+    """Open one local session without changing the Snowflake connector."""
+    engine = Connector(db_file=db_file, ai_functions=ai_functions)
+    try:
+        conn = engine.connect(database, schema, **kwargs)
+    except BaseException:
+        engine.close()
+        raise
+    conn._owner = engine
+    return conn

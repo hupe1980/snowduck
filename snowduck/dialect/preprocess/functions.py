@@ -1,16 +1,11 @@
-"""Snowflake scalar functions that have no direct DuckDB equivalent.
-
-Each entry is a small builder that rewrites one Snowflake function call into
-DuckDB expressions. Registering them in one table (rather than as branches of a
-long ``elif`` chain) keeps the supported surface introspectable - see
-:func:`supported_functions`, which the documentation is generated from.
-"""
+"""Rewrite Snowflake scalar functions using SQLGlot node and name lookups."""
 
 from typing import Any, Callable, cast
 
 import sqlglot
 from sqlglot import exp
 
+from ...ai import bind_ai_arguments
 from ..context import DialectContext
 
 Builder = Callable[[list[exp.Expression], DialectContext], exp.Expression | None]
@@ -18,15 +13,10 @@ Builder = Callable[[list[exp.Expression], DialectContext], exp.Expression | None
 _BUILDERS: dict[str, Builder] = {}
 _CATEGORIES: dict[str, str] = {}
 
-# sqlglot promotes functions from a generic Anonymous call to a dedicated node
-# as its Snowflake coverage grows, and a name-only registry silently stops
-# firing when that happens. Registering the node class alongside the name keeps
-# a builder working across those upgrades.
+# SQLGlot can parse the same function as a dedicated node or an anonymous call.
 _NODE_BUILDERS: dict[type[exp.Func], Builder] = {}
 
-#: Builders that need the node itself rather than its argument list, because
-#: something other than an argument decides the translation - sqlglot folds
-#: TO_BINARY and TRY_TO_BINARY into one node with a `safe` flag, for instance.
+# A typed builder can inspect flags such as safe on TRY_TO_BINARY.
 NodeBuilder = Callable[[Any, DialectContext], "exp.Expression | None"]
 _TYPED_BUILDERS: dict[type[exp.Func], NodeBuilder] = {}
 
@@ -67,9 +57,7 @@ def _add_builder(category: str, name: str, fn: Builder) -> None:
         _NODE_BUILDERS[node] = fn
 
 
-#: Snowflake names whose sqlglot node is not the CamelCase of the name, so
-#: `_node_class` cannot find it. Without this the builder only fires for a call
-#: sqlglot left as Anonymous - which, for these, it never does.
+# Exceptions to the CamelCase convention used by _node_class.
 _NODE_ALIASES: dict[str, str] = {
     "OCTET_LENGTH": "ByteLength",
 }
@@ -92,9 +80,7 @@ def supported_functions() -> dict[str, list[str]]:
     return grouped
 
 
-# ---------------------------------------------------------------------------
 # helpers
-# ---------------------------------------------------------------------------
 
 
 def _call(name: str, *args: exp.Expression | None) -> exp.Anonymous:
@@ -146,9 +132,7 @@ def _truthy(value: exp.Expression) -> exp.Expression:
     return exp.Cast(this=value, to=exp.DataType.build("BOOLEAN"))
 
 
-# ---------------------------------------------------------------------------
 # Semi-structured
-# ---------------------------------------------------------------------------
 
 
 @_register("Semi-structured", "OBJECT_AGG")
@@ -398,9 +382,7 @@ def _to_object(
     return exp.Cast(this=args[0], to=exp.DataType.build("JSON"))
 
 
-# ---------------------------------------------------------------------------
 # String
-# ---------------------------------------------------------------------------
 
 
 @_register("String", "TRY_BASE64_DECODE_STRING")
@@ -701,9 +683,7 @@ def _parse_url(
     return _call("json_object", *pairs)
 
 
-# ---------------------------------------------------------------------------
 # Date & time
-# ---------------------------------------------------------------------------
 
 # DuckDB's dayofweek(): Sunday = 0 ... Saturday = 6.
 _WEEKDAYS = {
@@ -781,21 +761,35 @@ def _shift_to_weekday(
     )
 
 
-# ---------------------------------------------------------------------------
 # Boolean & aggregate
-# ---------------------------------------------------------------------------
 
 
 @_register("Context", "LAST_QUERY_ID")
 def _last_query_id(
     args: list[exp.Expression], ctx: DialectContext
 ) -> exp.Expression | None:
-    """The id of the session's previous statement.
+    if not args:
+        return _str(ctx.last_query_id) if ctx.last_query_id else exp.Null()
+    if len(args) != 1 or not args[0].is_int:
+        raise ValueError("LAST_QUERY_ID requires one integer position")
+    position = int(args[0].sql())
+    if not position or abs(position) > len(ctx.query_ids):
+        return exp.Null()
+    return _str(ctx.query_ids[position if position < 0 else position - 1])
 
-    Snowflake's optional argument selects an older statement; only the most
-    recent one is tracked here, so any argument reports the same id.
-    """
-    return _str(ctx.last_query_id or "00000000-0000-0000-0000-000000000000")
+
+@_register("Context", "CURRENT_SESSION")
+def _session(args: list[exp.Expression], ctx: DialectContext) -> exp.Expression:
+    return exp.Literal.number(ctx.session_id)
+
+
+@_register("Context", "CURRENT_TRANSACTION")
+def _transaction(args: list[exp.Expression], ctx: DialectContext) -> exp.Expression:
+    return (
+        exp.Literal.number(ctx.transaction_id)
+        if ctx.transaction_id is not None
+        else exp.Null()
+    )
 
 
 @_register("Context", "SYSTEM$TYPEOF")
@@ -815,9 +809,7 @@ def _hll(args: list[exp.Expression], ctx: DialectContext) -> exp.Expression | No
     return _call("approx_count_distinct", args[0])
 
 
-# ---------------------------------------------------------------------------
 # Session context
-# ---------------------------------------------------------------------------
 
 SERVER_VERSION = "9.8.1"
 
@@ -835,10 +827,8 @@ _CONTEXT_FUNCTIONS: dict[str, Callable[[DialectContext], str]] = {
     "CURRENT_ACCOUNT_NAME": lambda ctx: "SNOWDUCK",
     "CURRENT_ORGANIZATION_NAME": lambda ctx: "SNOWDUCK",
     "CURRENT_CLIENT": lambda ctx: f"SnowDuck {SERVER_VERSION}",
-    "CURRENT_SESSION": lambda ctx: "4711",
     "CURRENT_REGION": lambda ctx: "AWS_US_EAST_1",
     "CURRENT_IP_ADDRESS": lambda ctx: "127.0.0.1",
-    "CURRENT_TRANSACTION": lambda ctx: "4711",
     "CURRENT_STATEMENT": lambda ctx: "",
 }
 
@@ -846,9 +836,7 @@ for _name, _getter in _CONTEXT_FUNCTIONS.items():
     _add_builder("Context", _name, _context_literal(_getter))
 
 
-# ---------------------------------------------------------------------------
 # entry point
-# ---------------------------------------------------------------------------
 
 
 def preprocess_functions(
@@ -870,6 +858,14 @@ def preprocess_functions(
         return expression
 
     if isinstance(expression, exp.Func):
+        name = (
+            expression.name
+            if isinstance(expression, exp.Anonymous)
+            else expression.sql_name()
+        )
+        if name.upper().startswith("AI_"):
+            bind_ai_arguments(expression, name.upper())
+            return expression
         typed_builder = _TYPED_BUILDERS.get(type(expression))
         if typed_builder is not None:
             replacement = typed_builder(expression, context)

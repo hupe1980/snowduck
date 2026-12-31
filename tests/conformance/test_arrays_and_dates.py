@@ -39,8 +39,8 @@ def test_array_to_string_does_not_quote(conn):
 def test_array_contains_over_native_list(conn):
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT ARRAY_CONTAINS('a', SPLIT('a,b', ',')), "
-            "ARRAY_CONTAINS('z', SPLIT('a,b', ','))"
+            "SELECT ARRAY_CONTAINS('a'::VARIANT, SPLIT('a,b', ',')), "
+            "ARRAY_CONTAINS('z'::VARIANT, SPLIT('a,b', ','))"
         )
         assert cur.fetchone() == (True, False)
 

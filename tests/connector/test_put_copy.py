@@ -17,5 +17,5 @@ def test_put_copies_file_to_stage_dir(monkeypatch):
         cur = conn.cursor()
         cur.execute(f"PUT file://{source_path} @mystage")
 
-        copied = os.path.join(stage_dir, "mystage", "data.csv")
+        copied = os.path.join(stage_dir, "MYSTAGE", "data.csv")
         assert os.path.exists(copied)

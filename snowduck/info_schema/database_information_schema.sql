@@ -5,8 +5,35 @@
 -- a different column set, so SnowDuck materialises Snowflake's views in a
 -- hidden schema and rewrites `<db>.INFORMATION_SCHEMA.<view>` references onto
 -- them (see snowduck.dialect.preprocess.info_schema).
+CREATE SCHEMA IF NOT EXISTS {database}.PUBLIC;
 CREATE SCHEMA IF NOT EXISTS {database}.{info_schema_name};
 
+
+-- Schemas SnowDuck was explicitly asked to create.
+--
+-- Needed only for MAIN. DuckDB gives every attached database an internal
+-- schema literally named `main`, which cannot be dropped or renamed
+-- ("Cannot drop entry \"main\" because it is an internal system entry"), so
+-- `CREATE SCHEMA db.MAIN` collides with it case-insensitively and the stored
+-- name stays lower case. Without this registry there is no way to tell a
+-- user's Snowflake schema MAIN from DuckDB's own plumbing.
+CREATE TABLE IF NOT EXISTS {database}.{info_schema_name}._created_schemas (
+    database_name VARCHAR,
+    schema_name VARCHAR,
+    PRIMARY KEY (database_name, schema_name)
+);
+
+CREATE TABLE IF NOT EXISTS {database}.{info_schema_name}._columns_ext (
+    ext_table_catalog VARCHAR,
+    ext_table_schema VARCHAR,
+    ext_table_name VARCHAR,
+    ext_column_name VARCHAR,
+    ext_character_maximum_length INTEGER,
+    ext_character_octet_length INTEGER,
+    ext_logical_type VARCHAR,
+    ext_view_zone VARCHAR,
+    PRIMARY KEY (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
+);
 
 -- INFORMATION_SCHEMA.COLUMNS
 CREATE VIEW IF NOT EXISTS {database}.{info_schema_name}._columns AS

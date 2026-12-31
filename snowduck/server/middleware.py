@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
-from .shared import ServerError, session_manager
+from .shared import ServerError
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -99,7 +99,11 @@ class TokenValidationMiddleware(BaseHTTPMiddleware):
         token = auth[17:-1]
         request.state.token = token  # Store token in request state for later use
 
-        if not session_manager.session_exists(token):
+        if (
+            not auth.startswith('Snowflake Token="')
+            or not auth.endswith('"')
+            or not request.app.state.sessions.session_exists(token)
+        ):
             raise ServerError(
                 status_code=401,
                 code="390104",

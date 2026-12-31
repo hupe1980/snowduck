@@ -1,4 +1,4 @@
-"""Date functions preprocessing - automatic casting of string literals to DATE.
+"""Apply session calendar rules, time zone conversions and date literal casts.
 
 DuckDB requires explicit type casts for string literals in date functions,
 while Snowflake performs implicit conversion. This module adds the necessary
@@ -6,8 +6,10 @@ CAST expressions to ensure compatibility.
 """
 
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlglot import exp
+from sqlglot.dialects.snowflake import Snowflake
 
 from ..context import DialectContext
 
@@ -72,6 +74,174 @@ def _cast_to_timestamp(expr: exp.Expression) -> exp.Expression:
     return expr
 
 
+_WEEK_PARTS: dict[type[exp.Expression], str] = {
+    exp.Week: "WEEK",
+    exp.WeekOfYear: "WEEKISO",
+    exp.YearOfWeek: "YEAROFWEEK",
+    exp.YearOfWeekIso: "YEAROFWEEKISO",
+    exp.DayOfWeek: "DAYOFWEEK",
+    exp.DayOfWeekIso: "DAYOFWEEKISO",
+}
+_ISO_PARTS = {"WEEKISO": "week", "YEAROFWEEKISO": "isoyear", "DAYOFWEEKISO": "isodow"}
+_WEEK_OPS = (exp.DateTrunc, exp.TimestampTrunc, exp.LastDay, exp.DateDiff)
+
+
+def _call(name: str, *args: exp.Expression) -> exp.Anonymous:
+    return exp.Anonymous(this=name, expressions=list(args))
+
+
+def _date(value: exp.Expression) -> exp.Expression:
+    if isinstance(value, (exp.Null, exp.Placeholder)):
+        return exp.cast(value, "DATE")
+    return _cast_to_date(value)
+
+
+def _week(node: exp.Expression, context: DialectContext) -> exp.Expression | None:
+    part = _WEEK_PARTS.get(type(node))
+    if isinstance(node, exp.Extract):
+        raw = node.this.name.upper()
+        part = Snowflake.DATE_PART_MAPPING.get(raw, raw)
+        if part not in _WEEK_PARTS.values():
+            return None
+    elif isinstance(node, _WEEK_OPS):
+        unit = node.args.get("unit")
+        if (
+            not unit
+            or Snowflake.DATE_PART_MAPPING.get(unit.name.upper(), unit.name.upper())
+            != "WEEK"
+        ):
+            return None
+    elif not part:
+        return None
+
+    value = _date(node.expression if isinstance(node, exp.Extract) else node.this)
+    if part in _ISO_PARTS:
+        return _call(_ISO_PARTS[part], value)
+    start = int(context.session_parameters.get("WEEK_START", "0"))
+    first = start or 1
+    if part == "DAYOFWEEK":
+        if not start:
+            return _call("dayofweek", value)
+        return (_call("isodow", value) + (7 - first)) % 7 + 1
+
+    def boundary(day: exp.Expression) -> exp.Anonymous:
+        # DuckDB anchors full-week buckets on a Monday.
+        return _call(
+            "time_bucket",
+            exp.Interval(this=exp.Literal.string("7"), unit=exp.Var(this="DAY")),
+            day,
+            exp.Interval(
+                this=exp.Literal.string(str(first - 1)), unit=exp.Var(this="DAY")
+            ),
+        )
+
+    if isinstance(node, exp.DateDiff):
+        return _call(
+            "date_diff",
+            exp.Literal.string("week"),
+            boundary(_date(node.expression)),
+            boundary(value),
+        )
+    if isinstance(node, exp.LastDay):
+        return exp.cast(boundary(value), "DATE") + 6
+    if isinstance(node, (exp.TimestampTrunc, exp.DateTrunc)):
+        return boundary(value)
+
+    if context.session_parameters.get("WEEK_OF_YEAR_POLICY") == "1":
+        if part == "YEAROFWEEK":
+            return _call("year", value)
+        return _call("_snowduck_january_week", value, exp.Literal.number(first))
+    if first == 1:
+        return _call("isoyear" if part == "YEAROFWEEK" else "week", value)
+    # The fourth day lies in the year containing a majority of this week.
+    fourth = exp.cast(boundary(value), "DATE") + 3
+    if part == "YEAROFWEEK":
+        return _call("year", fourth)
+    return exp.IntDiv(
+        this=_call("dayofyear", fourth) + 6, expression=exp.Literal.number(7)
+    )
+
+
+def validate_zone(zone: str) -> None:
+    try:
+        ZoneInfo(zone)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError(
+            f"Unknown time zone {zone!r}. Use an IANA name such as Europe/Berlin."
+        ) from None
+
+
+def _convert_zone(node: exp.ConvertTimezone) -> exp.Expression:
+    source = node.args.get("source_tz")
+    target = node.args["target_tz"]
+    stamp = node.args["timestamp"]
+    for zone in (source, target):
+        if isinstance(zone, exp.Literal) and zone.is_string:
+            validate_zone(zone.this)
+    if source is not None:
+        # Keep qmark bindings in Snowflake order even though timezone() nests
+        # the source call inside the target call.
+        return _call("_snowduck_convert_zone", source, target, stamp)
+    if isinstance(target, exp.Null):
+        return exp.If(
+            this=exp.false(), true=exp.cast(stamp, "TIMESTAMPTZ"), false=exp.Null()
+        )
+    instant = exp.cast(stamp, "TIMESTAMPTZ", dialect="duckdb")
+    parent = node.parent
+    if (
+        isinstance(parent, exp.Cast)
+        and parent.to.this
+        in (exp.DataType.Type.TIMESTAMPNTZ, exp.DataType.Type.TIMESTAMP)
+    ) or (
+        isinstance(parent, exp.Anonymous)
+        and parent.name.upper() in ("TO_TIMESTAMP_NTZ", "TRY_TO_TIMESTAMP_NTZ")
+    ):
+        return _call("timezone", target, instant)
+    if not isinstance(target, exp.Literal) or not target.is_string:
+        raise ValueError(
+            "Use a literal target zone for two-argument CONVERT_TIMEZONE or specify both zones"
+        )
+    # TIMESTAMPTZ carries the instant. The projected Arrow column carries the zone.
+    return instant
+
+
+def display_zone(node: exp.Expr) -> str | None:
+    if isinstance(node, exp.ConvertTimezone) and node.args.get("source_tz") is None:
+        target = node.args["target_tz"]
+        if not isinstance(target, exp.Literal):
+            return None
+        return str(target.this)
+    elif (
+        isinstance(node, exp.Cast)
+        and node.to.this == exp.DataType.Type.TIMESTAMPTZ
+        and isinstance(node.this, exp.Literal)
+    ):
+        offset = _UTC_OFFSET.match(str(node.this.this).strip())
+        if not offset:
+            return None
+        return offset.expand(r"\g<sign>\g<hours>:\g<minutes>")
+    else:
+        return None
+
+
+def projection_zones(query: exp.Expr, width: int) -> dict[int, str]:
+    """Recover the zone of each directly projected timestamp by position."""
+    if not isinstance(query, exp.Select):
+        return {}
+    zones = {}
+    for i, expr in enumerate(query.expressions):
+        node = expr.unalias().unnest()
+        zone = display_zone(node)
+        if zone is None:
+            continue
+        if any(col.is_star for col in query.expressions[:i]):
+            if any(col.is_star for col in query.expressions[i + 1 :]):
+                raise ValueError("Use explicit columns around CONVERT_TIMEZONE")
+            i += width - len(query.expressions)
+        zones[i] = zone
+    return zones
+
+
 def preprocess_date_functions(
     expression: exp.Expression, context: DialectContext
 ) -> exp.Expression:
@@ -81,19 +251,21 @@ def preprocess_date_functions(
     but DuckDB requires explicit CAST. This preprocessor adds the necessary casts.
     """
 
-    # Date extraction functions - all take a date/timestamp as first arg
-    # exp.Year, exp.Month, exp.Day, exp.DayOfWeek, exp.DayOfYear,
-    # exp.Week, exp.WeekOfYear, exp.Quarter
+    if isinstance(expression, exp.ConvertTimezone):
+        return _convert_zone(expression)
+    if isinstance(expression, exp.CurrentTimezone):
+        return _call("current_setting", exp.Literal.string("TimeZone"))
+    week = _week(expression, context)
+    if week is not None:
+        return week
+
     if isinstance(
         expression,
         (
             exp.Year,
             exp.Month,
             exp.Day,
-            exp.DayOfWeek,
             exp.DayOfYear,
-            exp.Week,
-            exp.WeekOfYear,
             exp.Quarter,
         ),
     ):

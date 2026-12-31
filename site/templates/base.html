@@ -1,0 +1,82 @@
+{% set docs = get_section(path="docs/_index.md") %}
+{% if page %}{% set item = page %}{% elif section %}{% set item = section %}{% else %}{% set item = false %}{% endif %}
+{% set home = get_url(path="@/_index.md") %}
+{% if item %}
+{% set heading = item.title | default(value="Page not found") %}
+{% set desc = item.description | default(value=config.description) %}
+{% else %}{% set heading = "Page not found" %}{% set desc = config.description %}{% endif %}
+{% if config.title in heading %}{% set title = heading %}{% else %}{% set title = heading ~ " · " ~ config.title %}{% endif %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+<meta name="description" content="{{ desc }}">
+<meta name="theme-color" content="#fcfbf6">
+<link rel="icon" type="image/svg+xml" href="{{ get_url(path='duck.svg') }}">
+<link rel="preload" href="{{ get_url(path='sans.woff2') }}" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ get_url(path='style.css', cachebust=true) }}">
+<script src="{{ get_url(path='app.js', cachebust=true) }}" defer></script>
+{% if item %}
+<link rel="canonical" href="{{ item.permalink | safe }}">
+<meta property="og:url" content="{{ item.permalink | safe }}">
+<meta property="og:site_name" content="SnowDuck">
+<meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
+<meta property="og:title" content="{{ title }}">
+<meta property="og:description" content="{{ desc }}">
+<meta property="og:image" content="{{ get_url(path='preview.png') }}">
+<meta property="og:image:alt" content="SnowDuck, a yellow duck on an alpine lake. Run Snowflake SQL locally.">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "url": "{{ item.permalink | safe }}",
+  "description": {{ desc | json_encode | safe }},
+  "image": "{{ get_url(path='preview.png') | safe }}",
+  "inLanguage": "en",
+  {% if current_url == home %}
+  "@type": "SoftwareSourceCode",
+  "@id": "{{ home | safe }}#snowduck",
+  "name": "SnowDuck",
+  "codeRepository": "{{ config.extra.repo | safe }}",
+  "programmingLanguage": "Python",
+  "license": "{{ config.extra.repo | safe }}/blob/main/LICENSE",
+  "sameAs": "https://pypi.org/project/snowduck/",
+  "hasPart": [
+    {% for question in section.extra.questions %}
+    {
+      "@type": "Question",
+      "name": {{ question.title | json_encode | safe }},
+      "acceptedAnswer": {"@type": "Answer", "text": {{ question.answer | json_encode | safe }}}
+    }{% if not loop.last %},{% endif %}
+    {% endfor %}
+  ]
+  {% else %}
+  "@type": "{% if page %}TechArticle{% else %}CollectionPage{% endif %}",
+  "name": {{ heading | json_encode | safe }},
+  "headline": {{ heading | json_encode | safe }},
+  "about": {"@id": "{{ home | safe }}#snowduck", "name": "SnowDuck"},
+  "isPartOf": {"@type": "WebSite", "name": "SnowDuck", "url": "{{ home | safe }}"}
+  {% endif %}
+}
+</script>
+{% else %}<meta name="robots" content="noindex">{% endif %}
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap top" aria-label="Main">
+<a class="brand" href="{{ home }}"><img alt="" width="42" height="42" src="{{ get_url(path='duck.svg') }}">SnowDuck</a>
+<a href="{{ docs.permalink }}">Docs</a>
+<a class="wide" href="{{ get_url(path='@/docs/limitations.md') }}">Compatibility</a>
+<button id="search" data-index="{{ get_url(path='search_index.en.json') }}" aria-label="Search docs" aria-haspopup="dialog" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd aria-hidden="true"></kbd></button>
+<a class="github" href="{{ config.extra.repo }}">GitHub ↗</a>
+</nav></header>
+{% block main %}{% endblock %}
+<footer><div class="wrap"><a class="brand" href="{{ home }}"><img alt="" width="30" height="30" src="{{ get_url(path='duck.svg') }}">SnowDuck</a>
+<a href="{{ docs.permalink }}">Documentation</a><a href="https://pypi.org/project/snowduck/">PyPI ↗</a><a href="{{ config.extra.repo }}/issues">Report an issue ↗</a><a href="{{ config.extra.repo }}/blob/main/LICENSE">MIT license</a></div></footer>
+<dialog id="finder" aria-label="Documentation search">
+<form method="dialog"><input type="search" aria-label="Search docs" placeholder="Search guides and SQL functions" autofocus><button>Close</button></form>
+<p role="status"></p><div id="hits"></div>
+</dialog>
+</body></html>

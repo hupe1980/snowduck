@@ -7,9 +7,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 
 def mock_snowflake(func: F) -> F:
-    """
-    Decorator to apply SnowDuck as a mock for Snowflake.
-    """
+    """Run a synchronous test with a fresh in-memory connector patch."""
 
     @wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:

@@ -44,6 +44,24 @@ def test_generator_uniform(dialect_context):
     assert "random" in transpiled.lower()
 
 
-def test_generator_timelimit():
-    # TIMELIMIT is not supported easily in DuckDB, should be ignored or warned
-    pass
+def test_generator_timelimit(cursor):
+    from snowflake.connector.errors import ProgrammingError
+
+    for options in ("TIMELIMIT=>1", "ROWCOUNT=>4, TIMELIMIT=>1"):
+        with pytest.raises(ProgrammingError, match="TIMELIMIT"):
+            cursor.execute(f"SELECT * FROM TABLE(GENERATOR({options}))")
+    assert cursor.execute(
+        "SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT=>4))"
+    ).fetchone() == (4,)
+
+
+def test_generator_rowcount(cursor):
+    from snowflake.connector.errors import ProgrammingError
+
+    with pytest.raises(ProgrammingError, match="ROWCOUNT") as err:
+        cursor.execute("SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => -1))")
+    assert err.value.errno == 1046
+    for options in ("", "ROWCOUNT=>0", "ROWCOUNT=>NULL", "TIMELIMIT=>NULL"):
+        assert cursor.execute(
+            f"SELECT COUNT(*) FROM TABLE(GENERATOR({options}))"
+        ).fetchone() == (0,)

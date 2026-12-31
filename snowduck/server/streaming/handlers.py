@@ -1,11 +1,4 @@
-"""HTTP request handlers for Snowpipe Streaming API.
-
-This module contains handler functions organized by responsibility:
-- Channel handlers: open, drop, status, flush
-- Data handlers: append rows
-- Pipe handlers: pipe info, validate credentials
-- Auth handlers: token exchange, hostname
-"""
+"""Local Snowpipe Streaming endpoints for channel and row operations."""
 
 from __future__ import annotations
 
@@ -14,38 +7,22 @@ import gzip
 import io
 import json
 import os
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .auth import generate_scoped_token, parse_form_urlencoded, store_scoped_token
-from .channel_manager import ChannelManager
-
-if TYPE_CHECKING:
-    pass
-
-# Shared channel manager instance
-channel_manager = ChannelManager()
-
-
-# =============================================================================
-# Authentication Handlers
-# =============================================================================
+from ...seeding import quote_identifier
+from .auth import generate_scoped_token, parse_form_urlencoded
 
 
 async def get_hostname(request: Request) -> Response:
-    """GET /v2/streaming/hostname - Return streaming API hostname.
-
-    The SDK uses this hostname for subsequent API calls.
-    Returns plain text (not JSON) as expected by SDK v1.1.2.
-    """
-    # Check for environment override
+    """Return the streaming hostname as plain text for the SDK."""
     env_hostname = os.getenv("SNOWDUCK_STREAMING_HOSTNAME")
     if env_hostname:
         return Response(env_hostname, media_type="text/plain")
 
-    # Return same host client connected to
     host_header = request.headers.get("host", "")
     if host_header:
         hostname = host_header.split(":")[0]
@@ -55,15 +32,11 @@ async def get_hostname(request: Request) -> Response:
 
 
 async def exchange_scoped_token(request: Request) -> Response:
-    """POST /oauth/token - Exchange for scoped API token.
-
-    Returns plain text JWT token as expected by SDK v1.1.2.
-    """
+    """Return a simulated scoped token as plain text."""
     content_type = request.headers.get("Content-Type", "")
     body = await _decompress_body(request)
     body_str = body.decode("utf-8")
 
-    # Parse request based on content type
     if "application/x-www-form-urlencoded" in content_type:
         params = parse_form_urlencoded(body_str)
         grant_type = params.get("grant_type")
@@ -76,25 +49,12 @@ async def exchange_scoped_token(request: Request) -> Response:
     if grant_type != "urn:ietf:params:oauth:grant-type:jwt-bearer":
         return Response("Invalid grant type", status_code=400, media_type="text/plain")
 
-    # Generate and store scoped token
     scoped_token = generate_scoped_token(scope)
-    original_auth = request.headers.get("Authorization", "")
-    store_scoped_token(scoped_token, original_auth)
-
     return Response(scoped_token, media_type="text/plain")
 
 
-# =============================================================================
-# Pipe Handlers
-# =============================================================================
-
-
 async def get_pipe_info(request: Request) -> JSONResponse:
-    """GET/POST /v2/streaming/.../pipes/{pipe}:pipe-info - Return pipe metadata.
-
-    Returns fake S3 config that passes SDK validation. Data flows via HTTP
-    (InsertRows mode), not cloud storage.
-    """
+    """Supply placeholder S3 metadata for SDK validation. Rows arrive over HTTP."""
     database = request.path_params["databaseName"]
     schema = request.path_params["schemaName"]
     pipe = request.path_params["pipeName"]
@@ -121,10 +81,7 @@ async def get_pipe_info(request: Request) -> JSONResponse:
 
 
 async def validate_credentials(request: Request) -> JSONResponse:
-    """POST /v2/streaming/.../pipes/{pipe}:validate-credentials - Validate access.
-
-    Always returns success since snowduck uses simplified auth.
-    """
+    """Simulate full access to the local pipe."""
     database = request.path_params["databaseName"]
     schema = request.path_params["schemaName"]
     pipe = request.path_params["pipeName"]
@@ -147,27 +104,25 @@ async def validate_credentials(request: Request) -> JSONResponse:
 
 async def get_table_info(request: Request) -> JSONResponse:
     """GET /v2/streaming/.../tables/{table}:table-info - Return table metadata."""
-    from ..shared import shared_connector
 
     database = request.path_params["databaseName"]
     schema = request.path_params["schemaName"]
     table = request.path_params["tableName"]
 
     try:
-        conn = shared_connector.connect(database, schema)
-        cursor = conn.cursor()
-
-        cursor.execute(f"""
-            SELECT column_name, data_type, is_nullable,
-                   character_maximum_length, numeric_precision, numeric_scale
-            FROM information_schema.columns
-            WHERE table_catalog = '{database}'
-              AND table_schema = '{schema}'
-              AND table_name = '{table}'
-            ORDER BY ordinal_position
-        """)
-        columns = cast(list[tuple[Any, ...]], cursor.fetchall())
-        cursor.close()
+        with request.app.state.engine.connect(database, schema) as conn:
+            columns = (
+                conn.cursor()
+                .execute(
+                    """
+                SELECT column_name,data_type,is_nullable,character_maximum_length,numeric_precision,numeric_scale
+                FROM information_schema.columns WHERE table_catalog=? AND table_schema=? AND table_name=?
+                ORDER BY ordinal_position
+            """,
+                    (database.upper(), schema.upper(), table.upper()),
+                )
+                .fetchall()
+            )
 
         if not columns:
             return JSONResponse(
@@ -205,11 +160,6 @@ async def get_table_info(request: Request) -> JSONResponse:
         return JSONResponse({"code": "ERROR", "message": str(e)}, status_code=500)
 
 
-# =============================================================================
-# Channel Handlers
-# =============================================================================
-
-
 async def open_channel(request: Request) -> JSONResponse:
     """PUT /v2/streaming/.../channels/{channel} - Open or reopen a channel."""
     database = request.path_params["databaseName"]
@@ -228,7 +178,7 @@ async def open_channel(request: Request) -> JSONResponse:
         except (json.JSONDecodeError, Exception):
             pass
 
-    channel = channel_manager.open_channel(
+    channel = request.app.state.channels.open_channel(
         database=database,
         schema=schema,
         pipe=pipe,
@@ -263,7 +213,9 @@ async def drop_channel(request: Request) -> JSONResponse:
     pipe = request.path_params["pipeName"]
     channel_name = request.path_params["channelName"]
 
-    dropped = channel_manager.drop_channel(database, schema, pipe, channel_name)
+    dropped = request.app.state.channels.drop_channel(
+        database, schema, pipe, channel_name
+    )
 
     if not dropped:
         return JSONResponse(
@@ -281,7 +233,9 @@ async def get_channel_status(request: Request) -> JSONResponse:
     pipe = request.path_params["pipeName"]
     channel_name = request.path_params["channelName"]
 
-    channel = channel_manager.get_channel(database, schema, pipe, channel_name)
+    channel = request.app.state.channels.get_channel(
+        database, schema, pipe, channel_name
+    )
 
     if not channel:
         return JSONResponse(
@@ -306,14 +260,7 @@ async def get_channel_status(request: Request) -> JSONResponse:
 
 
 async def bulk_channel_status(request: Request) -> JSONResponse:
-    """POST /v2/streaming/.../pipes/{pipe}:bulk-channel-status - Bulk status.
-
-    Response format matches Snowflake REST API documentation:
-    https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api
-
-    Request: {"channel_names": ["channel1", "channel2"]}
-    Response: {"channel_statuses": {"channel1": {...}, "channel2": {...}}}
-    """
+    """Return status keyed by the requested channel names."""
     database = request.path_params["databaseName"]
     schema = request.path_params["schemaName"]
     pipe = request.path_params["pipeName"]
@@ -334,25 +281,23 @@ async def bulk_channel_status(request: Request) -> JSONResponse:
             status_code=400,
         )
 
-    _, channel_statuses = channel_manager.get_bulk_status(
+    _, channel_statuses = request.app.state.channels.get_bulk_status(
         database, schema, pipe, channel_names
     )
 
-    # Response format per REST API documentation
     return JSONResponse({"channel_statuses": channel_statuses})
 
 
 async def flush_channel(request: Request) -> JSONResponse:
-    """POST /v2/streaming/.../channels/{channel}:flush - Flush channel data.
-
-    In snowduck, writes are synchronous, so this is a no-op.
-    """
+    """Acknowledge a flush. Local writes complete synchronously."""
     database = request.path_params["databaseName"]
     schema = request.path_params["schemaName"]
     pipe = request.path_params["pipeName"]
     channel_name = request.path_params["channelName"]
 
-    channel = channel_manager.get_channel(database, schema, pipe, channel_name)
+    channel = request.app.state.channels.get_channel(
+        database, schema, pipe, channel_name
+    )
 
     if not channel:
         return JSONResponse(
@@ -376,7 +321,9 @@ async def get_latest_committed_offset(request: Request) -> JSONResponse:
     pipe = request.path_params["pipeName"]
     channel_name = request.path_params["channelName"]
 
-    channel = channel_manager.get_channel(database, schema, pipe, channel_name)
+    channel = request.app.state.channels.get_channel(
+        database, schema, pipe, channel_name
+    )
 
     if not channel:
         return JSONResponse(
@@ -402,8 +349,8 @@ async def list_channels(request: Request) -> JSONResponse:
     prefix = f"{database.upper()}.{schema.upper()}.{pipe.upper()}."
 
     channels = []
-    with channel_manager._lock:
-        for key, channel in channel_manager._channels.items():
+    with request.app.state.channels._lock:
+        for key, channel in request.app.state.channels._channels.items():
             if key.startswith(prefix):
                 channels.append(
                     {
@@ -427,14 +374,8 @@ async def list_channels(request: Request) -> JSONResponse:
     )
 
 
-# =============================================================================
-# Data Handlers
-# =============================================================================
-
-
 async def append_rows(request: Request) -> JSONResponse:
     """POST /v2/streaming/data/.../channels/{channel}/rows - Append data rows."""
-    from ..shared import shared_connector
 
     database = request.path_params["databaseName"]
     schema = request.path_params["schemaName"]
@@ -443,76 +384,66 @@ async def append_rows(request: Request) -> JSONResponse:
     continuation_token = request.query_params.get("continuationToken")
     offset_token = request.query_params.get("offsetToken")
 
-    # Validate continuation token
-    channel = channel_manager.validate_continuation_token(
-        database, schema, pipe, channel_name, continuation_token or ""
-    )
-    if channel is None:
+    try:
+        body = await _decompress_body(request)
+        rows = _parse_ndjson(body.decode())
+        if not rows or any(
+            not isinstance(row, dict) or not row or row.keys() != rows[0].keys()
+            for row in rows
+        ):
+            raise ValueError("Expected records with matching fields")
+    except Exception:
         return JSONResponse(
             {
-                "code": "STALE_CONTINUATION_TOKEN_SEQUENCER",
-                "message": "Channel sequencer stale. Please reopen the channel",
+                "code": "INVALID_PAYLOAD",
+                "message": "Expected NDJSON objects with matching fields",
             },
             status_code=400,
         )
 
-    # Parse NDJSON body
-    body = await _decompress_body(request)
-    try:
-        rows = _parse_ndjson(body.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        return JSONResponse(
-            {"code": "INVALID_PAYLOAD", "message": f"Failed to parse NDJSON: {e}"},
-            status_code=400,
-        )
+    state = request.app.state
+    manager = state.channels
 
-    if rows:
-        table_name = pipe.upper()
-        conn = shared_connector.connect(database, schema)
-        cursor = conn.cursor()
-
-        try:
-            # Auto-create table and insert rows
-            _create_table_if_needed(cursor, table_name, rows[0])
-            _insert_rows(cursor, table_name, rows)
-        except Exception as e:
-            _record_error(channel, offset_token, str(e), len(rows))
-            return JSONResponse(
-                {"code": "INSERT_ERROR", "message": str(e)}, status_code=400
+    def commit_batch() -> JSONResponse:
+        # Validate after body reads. No reopen or second append can interleave
+        # between validation, database commit and issuing the next token.
+        with manager._lock:
+            channel = manager.validate_continuation_token(
+                database, schema, pipe, channel_name, continuation_token or ""
             )
-        finally:
-            cursor.close()
+            if channel is None:
+                return JSONResponse(
+                    {
+                        "code": "STALE_CONTINUATION_TOKEN_SEQUENCER",
+                        "message": "Reopen the channel",
+                    },
+                    status_code=400,
+                )
+            try:
+                with state.engine.connect(database, schema) as conn, conn.atomic():
+                    table = quote_identifier(pipe.upper())
+                    _create_table_if_needed(conn._duck_conn, table, rows[0])
+                    _insert_rows(conn._duck_conn, table, rows)
+            except Exception as exc:
+                _record_error(channel, offset_token, str(exc), len(rows))
+                return JSONResponse(
+                    {"code": "INSERT_ERROR", "message": str(exc)}, status_code=400
+                )
+            updated = manager.append_rows(
+                database, schema, pipe, channel_name, len(rows), offset_token
+            )
+            return JSONResponse(
+                {
+                    "next_continuation_token": updated.continuation_token,
+                    "rows_inserted": len(rows),
+                }
+            )
 
-    # Update channel
-    row_count = len(rows)
-    channel = channel_manager.append_rows(
-        database=database,
-        schema=schema,
-        pipe=pipe,
-        channel_name=channel_name,
-        row_count=row_count,
-        offset_token=offset_token,
-    )
-
-    if channel is None:
-        return JSONResponse(
-            {"code": "CHANNEL_NOT_FOUND", "message": "Channel not found"},
-            status_code=404,
-        )
-
-    return JSONResponse(
-        {
-            "next_continuation_token": channel.continuation_token,
-            "rows_inserted": row_count,
-        }
-    )
+    return await run_in_threadpool(commit_batch)
 
 
 async def register_blob(request: Request) -> JSONResponse:
-    """POST /v2/streaming/.../channels/{channel}:register-blobs - Register blobs.
-
-    Acknowledge blob registration but prefer HTTP mode.
-    """
+    """Acknowledge blob registration without reading cloud storage."""
     body = await _decompress_body(request)
     try:
         body_json = json.loads(body)
@@ -528,19 +459,9 @@ async def register_blob(request: Request) -> JSONResponse:
     )
 
 
-# =============================================================================
-# Telemetry Handlers
-# =============================================================================
-
-
 async def send_telemetry(request: Request) -> JSONResponse:
     """POST /telemetry/send/sessionless - Receive SDK telemetry."""
     return JSONResponse({"data": "ok", "success": True})
-
-
-# =============================================================================
-# Helper Functions
-# =============================================================================
 
 
 async def _decompress_body(request: Request) -> bytes:
@@ -617,19 +538,20 @@ def _create_table_if_needed(
 ) -> None:
     """Auto-create table based on first row structure."""
     col_defs = []
-    for col, val in sample_row.items():
+    for key, val in sample_row.items():
+        col = quote_identifier(key)
         if isinstance(val, bool):
-            col_defs.append(f'"{col}" BOOLEAN')
+            col_defs.append(f"{col} BOOLEAN")
         elif isinstance(val, int):
-            col_defs.append(f'"{col}" BIGINT')
+            col_defs.append(f"{col} BIGINT")
         elif isinstance(val, float):
-            col_defs.append(f'"{col}" DOUBLE')
+            col_defs.append(f"{col} DOUBLE")
         elif isinstance(val, (dict, list)):
-            col_defs.append(f'"{col}" JSON')
+            col_defs.append(f"{col} JSON")
         else:
-            col_defs.append(f'"{col}" VARCHAR')
+            col_defs.append(f"{col} VARCHAR")
 
-    sql = f'CREATE TABLE IF NOT EXISTS "{table_name}" ({", ".join(col_defs)})'
+    sql = f"CREATE TABLE IF NOT EXISTS {table_name} ({', '.join(col_defs)})"
     cursor.execute(sql)
 
 
@@ -638,20 +560,15 @@ def _insert_rows(cursor: Any, table_name: str, rows: list[dict[str, Any]]) -> No
     if not rows:
         return
 
-    columns = list(rows[0].keys())
-    columns_str = ", ".join(f'"{c}"' for c in columns)
-    placeholders = ", ".join("%s" for _ in columns)
-    sql = f'INSERT INTO "{table_name}" ({columns_str}) VALUES ({placeholders})'
+    columns = list(rows[0])
+    names = ", ".join(quote_identifier(c) for c in columns)
+    placeholders = ", ".join("?" for _ in columns)
+    sql = f"INSERT INTO {table_name} ({names}) VALUES ({placeholders})"
 
-    for row in rows:
-        values: list[Any] = []
-        for col in columns:
-            val = row.get(col)
-            if isinstance(val, (dict, list)):
-                values.append(json.dumps(val))
-            else:
-                values.append(val)
-        cursor.execute(sql, tuple(values))
+    def encode(val: Any) -> Any:
+        return json.dumps(val) if isinstance(val, (dict, list)) else val
+
+    cursor.executemany(sql, [[encode(row[col]) for col in columns] for row in rows])
 
 
 def _record_error(

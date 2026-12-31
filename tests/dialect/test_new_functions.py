@@ -1,5 +1,7 @@
 """Tests for newly added functions."""
 
+import json
+
 import duckdb
 from sqlglot import parse_one
 
@@ -259,9 +261,12 @@ def test_array_cat(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
-    assert res[0] == [1, 2, 3, 4]
+    assert json.loads(res[0]) == [1, 2, 3, 4]
 
 
 def test_array_append(dialect_context):
@@ -274,9 +279,12 @@ def test_array_append(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
-    assert res[0] == [1, 2, 3, 4]
+    assert json.loads(res[0]) == [1, 2, 3, 4]
 
 
 def test_array_prepend(dialect_context):
@@ -289,9 +297,12 @@ def test_array_prepend(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
-    assert res[0] == [1, 2, 3, 4]
+    assert json.loads(res[0]) == [1, 2, 3, 4]
 
 
 def test_array_sort(dialect_context):
@@ -304,9 +315,12 @@ def test_array_sort(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
-    assert res[0] == [1, 1, 3, 4, 5]
+    assert json.loads(res[0]) == [1, 1, 3, 4, 5]
 
 
 def test_array_reverse(dialect_context):
@@ -319,9 +333,12 @@ def test_array_reverse(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
-    assert res[0] == [3, 2, 1]
+    assert json.loads(res[0]) == [3, 2, 1]
 
 
 def test_array_min(dialect_context):
@@ -379,7 +396,10 @@ def test_arrays_overlap(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
     assert res[0] is True
 
@@ -394,7 +414,10 @@ def test_array_position_null_return(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
     assert res[0] is None  # Should be NULL, not -1
 
@@ -589,7 +612,7 @@ def test_array_distinct(conn):
         cursor.execute("SELECT ARRAY_DISTINCT(ARRAY_CONSTRUCT(1, 2, 2, 3, 3, 3))")
         res = cursor.fetchone()
         # Should have unique elements (order may vary)
-        arr = res[0]
+        arr = json.loads(res[0])
         assert sorted(arr) == [1, 2, 3]
 
 
@@ -603,7 +626,7 @@ def test_array_intersection(conn):
             )
         """)
         res = cursor.fetchone()
-        arr = res[0]
+        arr = json.loads(res[0])
         assert sorted(arr) == [2, 3]
 
 
@@ -630,7 +653,7 @@ def test_array_except(conn):
             )
         """)
         res = cursor.fetchone()
-        arr = res[0]
+        arr = json.loads(res[0])
         assert arr == [1]
 
 

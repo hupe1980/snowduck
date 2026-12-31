@@ -7,8 +7,8 @@ on:
 
 permissions:
   contents: write
-  id-token: write  # REQUIRED for PyPI trusted publishing
-  packages: write  # REQUIRED for GHCR
+  id-token: write  # PyPI trusted publishing
+  packages: write  # GHCR
 
 jobs:
   build-and-release:
@@ -20,43 +20,38 @@ jobs:
           fetch-depth: 0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
-        with:
-          version: "latest"
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
 
       - name: Install dependencies
         run: |
-          uv sync
+          uv sync --locked
 
       - name: Run tests
         run: |
-          uv run pytest tests/
+          uv run --locked pytest tests/
 
       - name: Build package
         run: |
           uv build
 
-      - name: Extract version from tag
-        id: get_version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-
-      - name: Create Release Notes
-        id: release_notes
+      - name: Read changelog for this tag
         run: |
-          # Extract latest changes from CHANGELOG if it exists
-          if [ -f CHANGELOG.md ]; then
-            awk '/^## \[/ { if (p) exit; p=1; next } p' CHANGELOG.md > release_notes.md
-          else
-            echo "Release ${{ steps.get_version.outputs.VERSION }}" > release_notes.md
+          version="${GITHUB_REF_NAME#v}"
+          test "$(uv version --short)" = "$version"
+          awk -v heading="[$version]" '
+            /^## / { if (matched) exit; matched = ($2 == heading); next }
+            /^\[.*\]: / { exit }
+            matched { print }
+          ' CHANGELOG.md > release_notes.md
+          if ! grep -q '[^[:space:]]' release_notes.md; then
+            echo "::error::Missing CHANGELOG.md entry for $version"
+            exit 1
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           body_path: release_notes.md
@@ -71,7 +66,6 @@ jobs:
           packages-dir: dist/
           skip-existing: true
           verbose: true
-          # Attestations provide cryptographic proof of package origin
           attestations: true
 
   docker:

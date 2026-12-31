@@ -1,8 +1,14 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Optional, TypedDict, cast
 
 from snowflake.connector.cursor import ResultMetadata
+from sqlglot import exp
+
+from ..ai import OBJECT_FUNCTIONS
+from ..dialect.preprocess.arrays import ARRAY_TRANSFORMS, array_aggregate
+from ..dialect.preprocess.dates import display_zone
+from ..dialect.preprocess.sources import Fields, project, resolve_sources
 
 
 def convert_dbapi_description_to_describe(
@@ -47,9 +53,15 @@ class ColumnInfo(TypedDict):
 
 
 DUCKDB_TO_SF_TYPE = {
+    "OBJECT": "object",
+    "ARRAY": "array",
     "FIXED": "fixed",
     "BIGINT": "fixed",
     "BLOB": "binary",
+    "BINARY": "binary",
+    "FLOAT": "real",
+    "SMALLINT": "fixed",
+    "TINYINT": "fixed",
     "BOOLEAN": "boolean",
     "DATE": "date",
     "DECIMAL": "fixed",
@@ -60,6 +72,7 @@ DUCKDB_TO_SF_TYPE = {
     "JSON": "variant",
     "TIME": "time",
     "TIMESTAMP WITH TIME ZONE": "timestamp_tz",
+    "TIMESTAMP_LTZ": "timestamp_ltz",
     "TIMESTAMP_NS": "timestamp_ntz",
     "TIMESTAMP": "timestamp_ntz",
     "UBIGINT": "fixed",
@@ -67,12 +80,115 @@ DUCKDB_TO_SF_TYPE = {
 }
 
 
+_OBJECT_CALLS = OBJECT_FUNCTIONS | {
+    "OBJECT_PICK",
+    "OBJECT_DELETE",
+    "OBJECT_CONSTRUCT",
+    "OBJECT_CONSTRUCT_KEEP_NULL",
+}
+
+
+LOGICAL_TYPES = {
+    exp.DataType.Type.TIMESTAMPLTZ: "TIMESTAMP_LTZ",
+    exp.DataType.Type.OBJECT: "OBJECT",
+    exp.DataType.Type.ARRAY: "ARRAY",
+}
+
+
+Hint = dict[str, Any]
+
+
+def _expression_hint(node: exp.Expr) -> Hint | None:
+    if isinstance(node, exp.Anonymous) and node.name.upper() in (
+        "AS_ARRAY",
+        "AS_OBJECT",
+    ):
+        return {"logical_type": node.name.upper()[3:]}
+    if isinstance(node, exp.Cast) and node.to.this in LOGICAL_TYPES:
+        return {"logical_type": LOGICAL_TYPES[node.to.this]}
+    if isinstance(node, (exp.Struct, exp.JSONObject, exp.StarMap, exp.AIClassify)) or (
+        isinstance(node, exp.Anonymous) and node.name.upper() in _OBJECT_CALLS
+    ):
+        return {"logical_type": "OBJECT"}
+    if (
+        isinstance(node, (exp.Array, *ARRAY_TRANSFORMS))
+        or array_aggregate(node) is not None
+    ):
+        return {"logical_type": "ARRAY"}
+    if isinstance(node, (exp.DPipe, exp.Concat)):
+        return {"logical_type": "VARCHAR"}
+    if zone := display_zone(node):
+        return {"display_zone": zone}
+    return None
+
+
+def _agree(left: Hint | None, right: Hint | None) -> Hint | None:
+    if not left or not right:
+        return None
+    return {
+        key: left[key]
+        for key in ("logical_type", "display_zone", "character_maximum_length")
+        if left.get(key) and left[key] == right.get(key)
+    }
+
+
+def projection_hints(
+    query: exp.Query, lookup: Callable[[exp.Table], list[Hint]]
+) -> list[Hint]:
+    def load(table: exp.Table) -> Fields[Hint] | None:
+        columns = lookup(table)
+        if not columns:
+            return None
+        return [(c["name"].upper(), c) for c in columns]
+
+    # Avoid a scope walk for simple SELECTs and avoid opening the catalog for
+    # queries that do not project columns from their source.
+    source = query.args.get("from_")
+    table = source.this if source is not None else None
+    if (
+        isinstance(query, exp.Select)
+        and not query.args.get("joins")
+        and not query.args.get("with_")
+        and (
+            table is None
+            or isinstance(table, exp.Table)
+            and not table.alias_column_names
+            and not table.args.get("pivots")
+        )
+    ):
+        sources: dict[str, Fields[Hint] | None] = {}
+        if (
+            table
+            and table.name
+            and any(
+                isinstance(n.unalias().unnest(), (exp.Column, exp.Star))
+                for n in query.expressions
+            )
+        ):
+            sources[table.alias_or_name.upper()] = load(table)
+        fields = project(query, sources, _expression_hint)
+    else:
+        # SQLGlot scope resolution requires consistent spelling of CTE names.
+        root = query.copy()
+        for ident in root.find_all(exp.Identifier):
+            if not ident.quoted:
+                ident.set("this", ident.name.upper())
+        fields = resolve_sources(
+            root,
+            load,
+            _expression_hint,
+            agree=_agree,
+            null_extend=lambda h: dict(h, is_nullable="YES"),
+        )
+    return [dict(hint or {}, name=name) for name, hint in fields or ()]
+
+
 def describe_as_rowtype(
     describe_results: list[tuple[str, str, str, str, str, str]],
     database: str | None = None,
     schema: str | None = None,
     table: str | None = None,
-    overrides: dict[str, dict[str, int | str | None]] | None = None,
+    overrides: Sequence[dict[str, Any]] | None = None,
 ) -> list[ColumnInfo]:
     """
     Convert DuckDB column types to Snowflake row types returned by the API.
@@ -98,10 +214,22 @@ def describe_as_rowtype(
         return value.upper() == "YES"
 
     def as_column_info(
-        column_name: str, column_type: str, nullability: str | None
+        column_name: str,
+        column_type: str,
+        nullability: str | None,
+        meta: dict[str, Any],
     ) -> ColumnInfo:
         column_type_str = str(column_type)
-        if column_type_str.startswith("DECIMAL"):
+        logical = meta.get("logical_type")
+        if logical == "TIMESTAMP_LTZ" and column_type_str == "TIMESTAMP WITH TIME ZONE":
+            normalized_type = "TIMESTAMP_LTZ"
+        elif logical in ("ARRAY", "OBJECT") and column_type_str == "JSON":
+            normalized_type = logical
+        elif logical == "VARCHAR":
+            normalized_type = "VARCHAR"
+        elif column_type_str.endswith("[]"):
+            normalized_type = "ARRAY"
+        elif column_type_str.startswith("DECIMAL"):
             normalized_type = "DECIMAL"
         elif column_type_str.upper().startswith("VARCHAR("):
             normalized_type = "VARCHAR"
@@ -128,7 +256,7 @@ def describe_as_rowtype(
             "collation": None,
         }
 
-        if column_type_str.startswith("DECIMAL"):
+        if normalized_type == "DECIMAL":
             match = re.search(r"\((\d+),(\d+)\)", column_type_str)
             info["precision"] = int(match[1]) if match else 38
             info["scale"] = int(match[2]) if match else 0
@@ -149,50 +277,21 @@ def describe_as_rowtype(
             info["byteLength"] = length
             info["length"] = length
 
-        if overrides and column_name in overrides:
-            meta = overrides[column_name]
-            if "is_nullable" in meta and meta["is_nullable"] is not None:
-                info["nullable"] = str(meta["is_nullable"]).upper() == "YES"
-            if (
-                "character_maximum_length" in meta
-                and meta["character_maximum_length"] is not None
-            ):
-                info["length"] = int(meta["character_maximum_length"])
-                info["byteLength"] = int(meta["character_maximum_length"])
-            if "numeric_precision" in meta and meta["numeric_precision"] is not None:
-                info["precision"] = int(meta["numeric_precision"])
-            if "numeric_scale" in meta and meta["numeric_scale"] is not None:
-                info["scale"] = int(meta["numeric_scale"])
-
+        if meta.get("is_nullable") is not None:
+            info["nullable"] = str(meta["is_nullable"]).upper() == "YES"
+        if meta.get("character_maximum_length") is not None:
+            info["length"] = info["byteLength"] = int(meta["character_maximum_length"])
+        if meta.get("numeric_precision") is not None:
+            info["precision"] = int(meta["numeric_precision"])
+        if meta.get("numeric_scale") is not None:
+            info["scale"] = int(meta["numeric_scale"])
         return info
 
     return [
-        as_column_info(name, col_type, nullability)
-        for name, col_type, nullability, *_ in describe_results
+        as_column_info(name, col_type, nullability, overrides[i] if overrides else {})
+        for i, (name, col_type, nullability, *_) in enumerate(describe_results)
     ]
 
 
-def describe_as_result_metadata(
-    describe_results: list[tuple[str, str, str, str, str, str]],
-    database: str | None = None,
-    schema: str | None = None,
-    table: str | None = None,
-    overrides: dict[str, dict[str, int | str | None]] | None = None,
-) -> list[ResultMetadata]:
-    """
-    Convert describe results to Snowflake-compatible result metadata.
-
-    Args:
-        describe_results (list[tuple]): A list of tuples containing column metadata.
-        database (str, optional): The database name.
-        schema (str, optional): The schema name.
-
-    Returns:
-        list[ResultMetadata]: A list of Snowflake result metadata.
-    """
-    return [
-        ResultMetadata.from_column(cast(dict[str, Any], c))
-        for c in describe_as_rowtype(
-            describe_results, database, schema, table, overrides
-        )
-    ]
+def result_metadata(columns: Sequence[ColumnInfo]) -> list[ResultMetadata]:
+    return [ResultMetadata.from_column(cast(dict[str, Any], c)) for c in columns]

@@ -25,21 +25,26 @@ WHERE database_name NOT IN (
 -- `CREATE SCHEMA db.MAIN` collides with it case-insensitively and the stored
 -- name stays lower case. Without this registry there is no way to tell a
 -- user's Snowflake schema MAIN from DuckDB's own plumbing.
-CREATE TABLE IF NOT EXISTS {account_catalog_name}.{info_schema_name}._created_schemas (
+CREATE TABLE IF NOT EXISTS {account_catalog_name}.{info_schema_name}._empty_created_schemas (
     database_name VARCHAR,
     schema_name VARCHAR,
     PRIMARY KEY (database_name, schema_name)
 );
 
-CREATE TABLE IF NOT EXISTS {account_catalog_name}.{info_schema_name}._columns_ext (
+CREATE TABLE IF NOT EXISTS {account_catalog_name}.{info_schema_name}._empty_columns_ext (
     ext_table_catalog VARCHAR,
     ext_table_schema VARCHAR,
     ext_table_name VARCHAR,
     ext_column_name VARCHAR,
     ext_character_maximum_length INTEGER,
     ext_character_octet_length INTEGER,
+    ext_logical_type VARCHAR,
+    ext_view_zone VARCHAR,
     PRIMARY KEY (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
 );
+
+CREATE VIEW IF NOT EXISTS {account_catalog_name}.{info_schema_name}._columns_ext AS SELECT * FROM {account_catalog_name}.{info_schema_name}._empty_columns_ext;
+CREATE VIEW IF NOT EXISTS {account_catalog_name}.{info_schema_name}._created_schemas AS SELECT * FROM {account_catalog_name}.{info_schema_name}._empty_created_schemas;
 
 CREATE VIEW IF NOT EXISTS {account_catalog_name}.{info_schema_name}._columns AS
 SELECT
@@ -69,9 +74,11 @@ SELECT
         WHEN columns.data_type IN ('BLOB', 'BYTEA', 'BINARY', 'VARBINARY') THEN 'BINARY'
         WHEN columns.data_type = 'BOOLEAN' THEN 'BOOLEAN'
         WHEN columns.data_type = 'DATE' THEN 'DATE'
+        WHEN columns.data_type LIKE 'TIMESTAMP%WITH TIME ZONE' AND ext_logical_type = 'TIMESTAMP_LTZ' THEN 'TIMESTAMP_LTZ'
         WHEN columns.data_type LIKE 'TIMESTAMP%WITH TIME ZONE' THEN 'TIMESTAMP_TZ'
         WHEN STARTS_WITH(columns.data_type, 'TIMESTAMP') THEN 'TIMESTAMP_NTZ'
         WHEN STARTS_WITH(columns.data_type, 'TIME') THEN 'TIME'
+        WHEN columns.data_type = 'JSON' AND ext_logical_type IN ('ARRAY', 'OBJECT') THEN ext_logical_type
         WHEN columns.data_type = 'JSON' THEN 'VARIANT'
         WHEN ENDS_WITH(columns.data_type, '[]')
           OR STARTS_WITH(columns.data_type, 'LIST') THEN 'ARRAY'
@@ -108,10 +115,10 @@ SELECT
     NULL::VARCHAR AS identity_increment
 FROM system.information_schema.columns columns
 LEFT JOIN {account_catalog_name}.{info_schema_name}._columns_ext ext
-    ON ext_table_catalog = columns.table_catalog
-   AND ext_table_schema = columns.table_schema
-   AND ext_table_name = columns.table_name
-   AND ext_column_name = columns.column_name
+    ON ext_table_catalog = upper(columns.table_catalog)
+   AND ext_table_schema = upper(columns.table_schema)
+   AND ext_table_name = upper(columns.table_name)
+   AND ext_column_name = upper(columns.column_name)
 LEFT JOIN duckdb_columns ddb_columns
     ON ddb_columns.database_name = columns.table_catalog
    AND ddb_columns.schema_name = columns.table_schema

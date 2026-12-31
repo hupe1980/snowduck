@@ -1,93 +1,73 @@
-"""SnowDuck Server - A Snowflake-compatible REST API server backed by DuckDB.
-
-This server implements multiple Snowflake REST API layers:
-
-1. Internal Connector API (connector_api.py)
-   - Used by official Snowflake drivers (Python, JDBC, ODBC, Node.js)
-   - Endpoints: /session/v1/*, /queries/v1/*, /telemetry/*
-   - NOT part of public Snowflake REST API specs (reverse-engineered)
-
-2. Public SQL REST API (sql_api.py)
-   - Official documented API: https://docs.snowflake.com/en/developer-guide/sql-api/
-   - Endpoints: /api/v2/statements*
-   - Uses JWT/OAuth authentication
-
-3. Snowpipe Streaming API (streaming.py)
-   - Enables real-time data ingestion via Snowpipe Streaming SDK
-   - Endpoints: /v2/streaming/*, /oauth/token
-   - Uses OAuth/scoped tokens
-
-Usage:
-    # Start server with in-memory database
-    snowduck-server
-
-    # Start server with persistent database
-    SNOWDUCK_DB_PATH=/path/to/db.duckdb snowduck-server
-
-    # With custom host/port
-    snowduck-server --host 0.0.0.0 --port 8080 --debug
-"""
+"""Local HTTP interfaces for Python drivers, SQL clients and streaming tests."""
 
 from __future__ import annotations
 
 import argparse
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-from starlette.routing import Route
+from starlette.concurrency import run_in_threadpool
 
+from ..ai import AIFunctions
+from ..connector import Connector
 from .connector_api import get_connector_api_routes
 from .middleware import ErrorHandlingMiddleware, TokenValidationMiddleware
-from .sql_api import get_sql_api_routes
-from .streaming import streaming_routes
+from .session_manager import SessionManager
+from .sql_api import StatementManager, get_sql_api_routes
+from .sql_api.statement_manager import DEFAULT_RESULT_CACHE_BYTES
+from .streaming import ChannelManager, streaming_routes
 
 
-async def fallback_route(request: Request) -> JSONResponse:
-    """Fallback route to log unmatched requests.
-
-    This helps with debugging when connectors hit unexpected endpoints.
-    """
-    print(f"[FALLBACK] Unmatched request: {request.method} {request.url}")
-    body = await request.body()
-    if body:
-        print(f"[FALLBACK] Request body: {body.decode('utf-8')}")
-    return JSONResponse(
-        {"success": False, "message": "Route not found."}, status_code=404
+def _setup(application: Starlette) -> None:
+    state = application.state
+    state.engine = Connector(
+        db_file=os.getenv("SNOWDUCK_DB_PATH", ":memory:"),
+        ai_functions=state.ai_functions,
     )
+    state.sessions = SessionManager()
+    state.jobs = StatementManager(result_cache_bytes=state.result_cache_bytes)
+    state.channels = ChannelManager()
 
 
-def create_app(debug: bool = False) -> Starlette:
-    """Create and configure the SnowDuck Starlette application.
-
-    Args:
-        debug: Enable debug mode for detailed error messages
-
-    Returns:
-        Configured Starlette application
-    """
-    # Compose routes from all API modules
-    routes = [
-        # Internal Connector API (used by snowflake-connector-python)
-        *get_connector_api_routes(),
-        # Public SQL REST API (documented Snowflake API)
-        *get_sql_api_routes(),
-        # Snowpipe Streaming API
-        *streaming_routes,
-        # Fallback for debugging
-        Route("/{path:path}", fallback_route),
-    ]
-
-    app = Starlette(debug=debug, routes=routes)
-
-    # Add middleware (order matters - last added runs first)
-    app.add_middleware(ErrorHandlingMiddleware)
-    app.add_middleware(TokenValidationMiddleware)
-
-    return app
+@asynccontextmanager
+async def _lifespan(application: Starlette) -> AsyncIterator[None]:
+    state = application.state
+    if state.engine is None:
+        _setup(application)
+    try:
+        yield
+    finally:
+        await run_in_threadpool(state.jobs.close)
+        state.sessions.close()
+        state.engine.close()
+        state.engine = None
 
 
-# Default application instance
+def create_app(
+    debug: bool = False,
+    *,
+    ai_functions: AIFunctions | None = None,
+    result_cache_bytes: int | None = None,
+) -> Starlette:
+    """Create an independent local server with its own sessions and job queue."""
+    routes = [*get_connector_api_routes(), *get_sql_api_routes(), *streaming_routes]
+    application = Starlette(debug=debug, routes=routes, lifespan=_lifespan)
+    if result_cache_bytes is None:
+        result_cache_bytes = int(
+            os.getenv("SNOWDUCK_RESULT_CACHE_BYTES", str(DEFAULT_RESULT_CACHE_BYTES))
+        )
+    if type(result_cache_bytes) is not int or result_cache_bytes <= 0:
+        raise ValueError("result_cache_bytes must be a positive integer")
+    application.state.result_cache_bytes = result_cache_bytes
+    application.state.ai_functions = dict(ai_functions or {})
+    _setup(application)
+    application.add_middleware(TokenValidationMiddleware)
+    application.add_middleware(ErrorHandlingMiddleware)
+    return application
+
+
 app = create_app()
 
 

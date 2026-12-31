@@ -1,18 +1,44 @@
 import os
-import re
+import threading
+from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from duckdb import DuckDBPyConnection
 
-from ..helper import load_sql
+from ..helper import load_sql, sql_literal
 from ..macros import register_macros
+from ..storage import catalog_directory, catalog_files
 
 ACCOUNT_CATALOG_NAME = "_snowduck_account"
 INFO_SCHEMA_NAME = "_information_schema"
 
 
+@dataclass
+class _CatalogVersion:
+    value: int = 0
+
+
 class InfoSchemaManager:
+    _last_columns: tuple[tuple[int, str, str, str], list[dict[str, Any]]] | None = None
+
+    def invalidate_columns(self) -> None:
+        with self.lock:
+            self.version.value += 1
+
+    def snapshot_columns(
+        self, database: str, schema: str, table: str
+    ) -> list[dict[str, Any]]:
+        # Per-session, single-entry cache. DDL and transaction boundaries in
+        # any session invalidate it. Explicit transactions bypass it.
+        key = self.version.value, database.upper(), schema.upper(), table.upper()
+        if self._last_columns and self._last_columns[0] == key:
+            return self._last_columns[1]
+        columns = self.get_table_columns(database=database, schema=schema, table=table)
+        self._last_columns = key, columns
+        return columns
+
     def __init__(
         self,
         duck_conn: DuckDBPyConnection,
@@ -20,23 +46,58 @@ class InfoSchemaManager:
         info_schema_name: str = INFO_SCHEMA_NAME,
         storage: str = ":memory:",
     ) -> None:
-        """
-        Initializes the InfoSchemaManager with a DuckDB connection.
-
-        `storage` is the connection's own database file. Every Snowflake
-        database is a separate DuckDB catalog, so a file-backed session stores
-        each one alongside that file - otherwise `CREATE DATABASE` would be
-        silently in-memory and vanish on restart, taking every schema and table
-        in it along.
-        """
+        """Attach local catalogs and expose their metadata through one account."""
         self._duck_conn = duck_conn
         self._account_catalog_name = account_catalog_name
         self._info_schema_name = info_schema_name
         self._storage = storage
-        self._columns_cache: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        self.lock = threading.RLock()
+        self.version = _CatalogVersion()
         self._attach_account_database()
         self._attach_persisted_databases()
         self._create_account_information_schema()
+        self._create_session_columns()
+        self._refresh_metadata()
+
+    def for_session(self, session: DuckDBPyConnection) -> "InfoSchemaManager":
+        """Share catalog configuration and lock, execute on the client's transaction."""
+        manager = copy(self)
+        manager._duck_conn = session
+        manager._last_columns = None
+        manager._create_session_columns()
+        return manager
+
+    def _create_session_columns(self) -> None:
+        # The account view resolves temp.main on the querying connection.
+        # DuckDB then rolls back both the shadow and its declarations together.
+        self._duck_conn.execute(
+            "CREATE TEMP TABLE _snowduck_column_hints AS SELECT * FROM "
+            f"{self.account_catalog_name}.{self.info_schema_name}._empty_columns_ext WHERE FALSE"
+        )
+
+    def _column_store(self, database: str) -> str:
+        if database.upper() == "TEMP":
+            return "temp.main._snowduck_column_hints"
+        return f"{database}.{self.info_schema_name}._columns_ext"
+
+    def _refresh_metadata(self) -> None:
+        """Combine per-database metadata without making a write span two catalogs."""
+        account = f"{self.account_catalog_name}.{self.info_schema_name}"
+        for name in ("_columns_ext", "_created_schemas"):
+            databases = self._duck_conn.execute(
+                "SELECT database_name FROM duckdb_tables() WHERE schema_name = ? AND table_name = ? ORDER BY 1",
+                [self.info_schema_name, name],
+            ).fetchall()
+            parts = [f"SELECT * FROM {account}._empty{name}"]
+            if name == "_columns_ext":
+                parts.append("SELECT * FROM temp.main._snowduck_column_hints")
+            for (db,) in databases:
+                if db.isidentifier():
+                    parts.append(f'SELECT * FROM "{db}".{self.info_schema_name}.{name}')
+            self._duck_conn.execute(
+                f"CREATE OR REPLACE VIEW {account}.{name} AS "
+                + " UNION ALL ".join(parts)
+            )
 
     @property
     def base_catalog_name(self) -> str:
@@ -52,16 +113,17 @@ class InfoSchemaManager:
         return Path(self._storage).stem
 
     def database_path(self, database: str) -> str:
-        """Where a Snowflake database's catalog lives.
-
-        In-memory sessions keep everything in memory. A file-backed session
-        stores each catalog next to its own file, named after it, so the whole
-        set travels together and `reset` can find them.
-        """
+        """Named catalogs have a dedicated namespace separate from user files."""
+        if not database.isascii() or not database.isidentifier():
+            raise ValueError(f"Invalid database name: {database}")
         if self._storage == ":memory:":
             return ":memory:"
-        base = Path(self._storage)
-        return str(base.with_name(f"{base.stem}.{database.upper()}{base.suffix}"))
+        folder = catalog_directory(Path(self._storage))
+        folder.mkdir(exist_ok=True)
+        path = folder / f"{database.upper()}.duckdb"
+        if path.is_symlink():
+            raise ValueError("Catalog file must not be a symlink")
+        return str(path)
 
     @property
     def account_catalog_name(self) -> str:
@@ -78,46 +140,16 @@ class InfoSchemaManager:
         return self._info_schema_name
 
     def _attach_account_database(self) -> None:
-        """
-        Attaches the account database if it does not already exist.
-        """
-        # Check if database is already attached (important for file-based storage)
-        databases = self._execute_sql(
-            "SELECT database_name FROM duckdb_databases()"
-        ).fetchall()
-        db_names = [db[0] for db in databases]
-
-        if self.account_catalog_name not in db_names:
-            path = self.database_path(self.account_catalog_name)
-            self._execute_sql(
-                f"ATTACH DATABASE '{path}' AS {self.account_catalog_name}"
-            )
+        self._duck_conn.execute(
+            f"ATTACH IF NOT EXISTS ':memory:' AS {self.account_catalog_name}"
+        )
 
     def _attach_persisted_databases(self) -> None:
-        """Re-attach the catalogs a previous file-backed session left behind.
-
-        Each Snowflake database is its own DuckDB file next to the connection's
-        (see :meth:`database_path`), so without this a restart would come back
-        with the databases missing rather than restored.
-        """
-        if self._storage == ":memory:":
-            return
-
-        base = Path(self._storage)
-        attached = {
-            row[0].upper()
-            for row in self._execute_sql(
-                "SELECT database_name FROM duckdb_databases()"
-            ).fetchall()
-        }
-
-        for path in sorted(base.parent.glob(f"{base.stem}.*{base.suffix}")):
-            database = path.name[len(base.stem) + 1 : len(path.name) - len(base.suffix)]
-            if not database or not database.isidentifier():
-                continue
-            if database.upper() in attached:
-                continue
-            self._execute_sql(f"ATTACH DATABASE '{path}' AS {database.upper()}")
+        if self._storage != ":memory:":
+            for path in catalog_files(Path(self._storage)):
+                self._duck_conn.execute(
+                    f'ATTACH IF NOT EXISTS {sql_literal(str(path))} AS "{path.stem}"'
+                )
 
     def _create_account_information_schema(self) -> None:
         """
@@ -197,7 +229,7 @@ class InfoSchemaManager:
         if not database or not schema:
             return False
         rows = self._execute_sql(
-            f"SELECT 1 FROM {self.account_catalog_name}.{self.info_schema_name}"
+            f"SELECT 1 FROM {database}.{self.info_schema_name}"
             "._created_schemas WHERE database_name = $database "
             "AND schema_name = $schema",
             database=database.upper(),
@@ -233,7 +265,7 @@ class InfoSchemaManager:
         if not database or not schema:
             return
         self._execute_sql(
-            f"INSERT OR IGNORE INTO {self.account_catalog_name}."
+            f"INSERT OR IGNORE INTO {database}."
             f"{self.info_schema_name}._created_schemas "
             "(database_name, schema_name) VALUES ($database, $schema)",
             database=database.upper(),
@@ -245,7 +277,7 @@ class InfoSchemaManager:
         if not database or not schema:
             return
         self._execute_sql(
-            f"DELETE FROM {self.account_catalog_name}.{self.info_schema_name}"
+            f"DELETE FROM {database}.{self.info_schema_name}"
             "._created_schemas WHERE database_name = $database "
             "AND schema_name = $schema",
             database=database.upper(),
@@ -253,6 +285,12 @@ class InfoSchemaManager:
         )
 
     def create_database_information_schema(
+        self, *, database: str, schema: str | None = None
+    ) -> None:
+        with self.lock:
+            self._create_database_information_schema(database=database, schema=schema)
+
+    def _create_database_information_schema(
         self, *, database: str, schema: str | None = None
     ) -> None:
         """
@@ -266,7 +304,7 @@ class InfoSchemaManager:
 
         if not self.has_database(database):
             path = self.database_path(database)
-            self._execute_sql(f"ATTACH DATABASE '{path}' AS {database}")
+            self._execute_sql(f'ATTACH DATABASE {sql_literal(path)} AS "{database}"')
 
         # Keyed on the info schema rather than on the database: `CREATE DATABASE`
         # attaches the catalog through the normal translation path, so by the
@@ -283,6 +321,7 @@ class InfoSchemaManager:
             self._execute_sql(sql)
             # Register Snowflake-compatible macros in the new database
             register_macros(self._duck_conn, database=database)
+            self._refresh_metadata()
 
         if schema:
             if not schema.isidentifier():
@@ -312,7 +351,7 @@ class InfoSchemaManager:
             table=table,
         )
 
-    def record_column_lengths(
+    def record_columns(
         self,
         *,
         database: str,
@@ -320,22 +359,16 @@ class InfoSchemaManager:
         table: str,
         lengths: dict[str, int | None],
         replace: bool = True,
+        types: dict[str, str] | None = None,
+        zones: dict[str, str] | None = None,
     ) -> None:
-        """Remember the declared length of VARCHAR/CHAR columns.
-
-        DuckDB has no length-limited VARCHAR and drops the size at DDL time, so
-        `VARCHAR(20)` came back from INFORMATION_SCHEMA with a NULL
-        `character_maximum_length`. The declared size is kept here instead.
-
-        `replace` rewrites the whole table's entries, which is what a CREATE
-        wants. An ALTER passes `replace=False` and touches only the columns it
-        names; a `None` length there forgets a column that lost its size (it was
-        dropped, or retyped to something without one).
-        """
+        """Store declarations DuckDB erases. ALTER replaces only named fields."""
+        types = types or {}
+        zones = zones or {}
         if not database or not schema or not table:
             return
 
-        catalog = f"{self.account_catalog_name}.{self.info_schema_name}._columns_ext"
+        catalog = self._column_store(database)
         if replace:
             self._execute_sql(
                 f"DELETE FROM {catalog} WHERE upper(ext_table_catalog) = upper($database) "
@@ -345,7 +378,8 @@ class InfoSchemaManager:
                 schema=schema,
                 table=table,
             )
-        for column, length in lengths.items():
+        for column in lengths.keys() | types.keys() | zones.keys():
+            length = lengths.get(column)
             if not replace:
                 self._execute_sql(
                     f"DELETE FROM {catalog} "
@@ -358,97 +392,82 @@ class InfoSchemaManager:
                     table=table,
                     column=column,
                 )
-            if length is None:
+            if length is None and column not in types and column not in zones:
                 continue
             self._execute_sql(
                 f"INSERT INTO {catalog} (ext_table_catalog, ext_table_schema, "
                 "ext_table_name, ext_column_name, ext_character_maximum_length, "
-                "ext_character_octet_length) "
-                "VALUES ($database, $schema, $table, $column, $length, $octets)",
+                "ext_character_octet_length, ext_logical_type, ext_view_zone) "
+                "VALUES ($database, $schema, $table, $column, $length, $octets, $logical_type, $zone)",
                 database=database.upper(),
                 schema=schema.upper(),
                 table=table.upper(),
                 column=column,
                 length=length,
-                octets=length * 4,
+                octets=length * 4 if length is not None else None,
+                logical_type=types.get(column),
+                zone=zones.get(column),
             )
-        self._columns_cache.pop((database.upper(), schema.upper(), table.upper()), None)
+
+    def rename_column(
+        self, database: str, schema: str, table: str, old: str, new: str
+    ) -> None:
+        if database and schema:
+            self._duck_conn.execute(
+                f"UPDATE {self._column_store(database)} SET ext_column_name = ? "
+                "WHERE ext_table_schema = ? AND ext_table_name = ? AND ext_column_name = ?",
+                [new.upper(), schema.upper(), table.upper(), old.upper()],
+            )
+
+    def rename_metadata(
+        self, database: str, schema: str, table: str, new: str, *, swap: bool = False
+    ) -> None:
+        if not database or not schema:
+            return
+        self._duck_conn.execute(
+            f"UPDATE {database}.{self.info_schema_name}._columns_ext "
+            "SET ext_table_name = CASE WHEN ext_table_name = ? THEN ? ELSE ? END "
+            "WHERE ext_table_schema = ? AND (ext_table_name = ? OR (? AND ext_table_name = ?))",
+            [
+                table.upper(),
+                new.upper(),
+                table.upper(),
+                schema.upper(),
+                table.upper(),
+                swap,
+                new.upper(),
+            ],
+        )
 
     def get_table_columns(
         self, *, database: str, schema: str, table: str
     ) -> list[dict[str, Any]]:
-        """
-        Returns column metadata for a table from the account information schema.
-        """
-        key = (database.upper(), schema.upper(), table.upper())
-        if key in self._columns_cache:
-            return self._columns_cache[key]
-        query = f"""
-            SELECT
-                column_name,
-                is_nullable,
-                character_maximum_length,
-                numeric_precision,
-                numeric_scale,
-                data_type
-            FROM {self.account_catalog_name}.{self.info_schema_name}._columns
-            WHERE upper(table_catalog) = upper($database)
-                AND upper(table_schema) = upper($schema)
-                AND upper(table_name) = upper($table)
-            ORDER BY ordinal_position
-        """
-        rows = self._execute_sql(
-            query, database=database, schema=schema, table=table
+        """Read column details from this session rather than a stale name cache."""
+        rows = self._duck_conn.execute(
+            f"""SELECT c.column_name, c.is_nullable, e.ext_character_maximum_length,
+                   CASE WHEN c.data_type IN ('BIGINT','INTEGER','SMALLINT','TINYINT','HUGEINT',
+                      'UBIGINT','UINTEGER','USMALLINT','UTINYINT','UHUGEINT') THEN 38 ELSE c.numeric_precision END,
+                   c.numeric_scale, e.ext_logical_type, e.ext_view_zone
+            FROM duckdb_columns() c
+            LEFT JOIN {self.account_catalog_name}.{self.info_schema_name}._columns_ext e
+              ON upper(c.database_name)=e.ext_table_catalog AND upper(c.schema_name)=e.ext_table_schema
+             AND upper(c.table_name)=e.ext_table_name AND upper(c.column_name)=e.ext_column_name
+            WHERE upper(c.database_name)=? AND upper(c.schema_name)=? AND upper(c.table_name)=?
+            ORDER BY c.column_index""",
+            [database.upper(), schema.upper(), table.upper()],
         ).fetchall()
-        if not rows:
-            fallback = """
-                SELECT
-                    column_name,
-                    is_nullable,
-                    character_maximum_length,
-                    numeric_precision,
-                    numeric_scale,
-                    data_type
-                FROM system.information_schema.columns
-                WHERE upper(table_name) = upper($table)
-                ORDER BY ordinal_position
-            """
-            rows = self._execute_sql(fallback, table=table).fetchall()
-
-        result = []
-        for r in rows:
-            char_len = r[2]
-            data_type = r[5] if len(r) > 5 else None
-            if char_len is None and isinstance(data_type, str):
-                match = re.search(r"(VARCHAR|CHAR)\((\d+)\)", data_type, re.IGNORECASE)
-                if match:
-                    char_len = int(match[2])
-
-            numeric_precision = r[3]
-            numeric_scale = r[4]
-            if isinstance(data_type, str) and data_type.upper() in {
-                "INTEGER",
-                "BIGINT",
-                "SMALLINT",
-                "TINYINT",
-            }:
-                numeric_precision = 38
-                numeric_scale = 0
-
-            result.append(
-                {
-                    "name": r[0],
-                    "is_nullable": r[1],
-                    "character_maximum_length": char_len,
-                    "numeric_precision": numeric_precision,
-                    "numeric_scale": numeric_scale,
-                }
+        return [
+            dict(
+                name=name,
+                is_nullable="YES" if nullable else "NO",
+                character_maximum_length=length,
+                numeric_precision=precision,
+                numeric_scale=scale,
+                logical_type=logical_type,
+                display_zone=zone,
             )
-        self._columns_cache[key] = result
-        return result
-
-    def clear_cache(self) -> None:
-        self._columns_cache.clear()
+            for name, nullable, length, precision, scale, logical_type, zone in rows
+        ]
 
     def _execute_sql(self, sql: str, **params: Any) -> DuckDBPyConnection:
         """

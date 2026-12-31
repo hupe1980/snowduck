@@ -70,8 +70,9 @@ def test_information_schema_reports_snowflake_types(typed_table):
     assert types["C_STR"] == "TEXT"
     assert types["C_TS"] == "TIMESTAMP_NTZ"
     assert types["C_BIN"] == "BINARY"
-    # ARRAY, OBJECT and VARIANT are all stored as JSON, so all report VARIANT.
-    assert types["C_VAR"] == types["C_ARR"] == types["C_OBJ"] == "VARIANT"
+    assert types["C_VAR"] == "VARIANT"
+    assert types["C_ARR"] == "ARRAY"
+    assert types["C_OBJ"] == "OBJECT"
 
 
 # ---------------------------------------------------------------------------

@@ -57,15 +57,7 @@ def test_rowtype_overrides_from_info_schema():
     cur.execute("CREATE TABLE test_meta (a INTEGER NOT NULL, b VARCHAR(5))")
     cur.execute("SELECT a, b FROM test_meta")
 
-    describe_results = cur.describe_last_sql()
-    overrides = {c["name"]: c for c in conn.get_column_metadata("test_meta")}
-    rowtype = describe_as_rowtype(
-        describe_results,
-        database=conn.database,
-        schema=conn.schema,
-        table=cur.last_table_name,
-        overrides=overrides,
-    )
+    rowtype = cur.rowtype
 
     assert rowtype[0]["nullable"] is False
     assert rowtype[0]["precision"] == 38  # Integer precision normalized to 38

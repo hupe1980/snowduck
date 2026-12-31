@@ -103,7 +103,7 @@ CASES: list[tuple[str, str, object]] = [
     ("as_varchar_unquotes", "SELECT AS_VARCHAR(PARSE_JSON('\"x\"'))", "x"),
     ("array_size", "SELECT ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))", 3),
     # GET uses 0-based indexing on arrays.
-    ("get_is_zero_based", "SELECT GET(ARRAY_CONSTRUCT('a', 'b', 'c'), 1)", "b"),
+    ("get_is_zero_based", "SELECT GET(ARRAY_CONSTRUCT('a', 'b', 'c'), 1)", '"b"'),
     # -- Date & time --------------------------------------------------------
     # DAYNAME/MONTHNAME return three-letter abbreviations.
     ("dayname_abbreviated", "SELECT DAYNAME(TO_DATE('2024-01-01'))", "Mon"),
@@ -156,7 +156,7 @@ CASES: list[tuple[str, str, object]] = [
     ),
     (
         "array_contains_string",
-        "SELECT ARRAY_CONTAINS('two', ARRAY_CONSTRUCT(1, 'two'))",
+        "SELECT ARRAY_CONTAINS('two'::VARIANT, ARRAY_CONSTRUCT(1, 'two'))",
         True,
     ),
     # -- Documented quirks --------------------------------------------------
@@ -198,3 +198,33 @@ def test_snowflake_semantics(conn, sql, expected):
         return
     # Compare through str so DECIMAL/date results match their documented form.
     assert actual == expected or str(actual) == str(expected)
+
+
+@pytest.mark.parametrize(
+    "expr", ["1/0", "0/0", "1/(-0.0)", "x/y FROM (VALUES (1,0)) t(x,y)"]
+)
+def test_division_by_zero(conn, cursor, expr):
+    from snowflake.connector.errors import ProgrammingError
+
+    with conn.cursor() as other:
+        other.execute("SELECT 35")
+        with pytest.raises(ProgrammingError) as error:
+            cursor.execute(f"SELECT {expr}")
+        assert (error.value.errno, error.value.sqlstate) == (100051, "22012")
+        assert cursor.execute(
+            "SELECT CASE WHEN TRUE THEN 1 ELSE 1/0 END"
+        ).fetchone() == (1,)
+        assert other.fetchone() == (35,)
+
+
+def test_divide_guards(cursor):
+    for _ in range(2):
+        assert cursor.execute("SELECT DIV0NULL(NULL,0)").fetchone() == (None,)
+        assert cursor.execute("SELECT IFF(0=0 OR 0 IS NULL,0,NULL / 0)").fetchone() == (
+            0,
+        )
+    sql = "SELECT DIV0(?,?), DIV0NULL(?,?), 5 / NULLIF(?,0), ?::NUMBER(10,2)/?"
+    for divisor, expected in [(0, 0), (None, None), (2, 2.5)]:
+        assert cursor.execute(
+            sql, (5, divisor, 5, divisor, divisor, 5, 2)
+        ).fetchone() == (expected, expected or 0, 2.5 if divisor else None, 2.5)

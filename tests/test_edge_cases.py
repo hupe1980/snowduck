@@ -1,6 +1,4 @@
-"""Test edge cases and missing coverage identified in FINDINGS.md review."""
-
-from decimal import Decimal
+"""Connector lifecycle, result handling and fixture edge cases."""
 
 import pandas as pd
 import pytest
@@ -90,8 +88,9 @@ def test_seed_table_with_null_in_numeric():
     results = cur.fetchall()
 
     assert len(results) == 3
-    assert results[0] == (Decimal("1.0"), Decimal("10.5"))
-    assert results[1] == (Decimal("3.0"), Decimal("30.2"))
+    assert results[0] == (1, 10.5)
+    assert results[1] == (3, 30.2)
+    assert type(results[0][0]) is int and type(results[1][1]) is float
     assert results[2][0] is None  # NULL id
     assert results[2][1] is None  # NULL value
 
@@ -163,14 +162,15 @@ def test_seed_table_invalid_table_name():
     """Test that seed_table validates table names (SQL injection protection)."""
     conn = snowflake.connector.connect()
 
-    # This should work - valid identifier
     data = {"id": [1, 2]}
     seed_table(conn, "valid_table_123", data)
 
-    # These currently don't raise errors but SHOULD for security
-    # TODO: Add validation in seed_table()
-    # with pytest.raises(ValueError, match="Invalid table name"):
-    #     seed_table(conn, "table; DROP TABLE users; --", data)
+    seed_table(conn, "table; DROP TABLE valid_table_123; --", data)
+    assert conn.cursor().execute("SELECT count(*) FROM valid_table_123").fetchone() == (
+        2,
+    )
+    with pytest.raises(ValueError):
+        seed_table(conn, "schema..items", data)
 
 
 @mock_snowflake
@@ -179,15 +179,12 @@ def test_multiple_execute_on_same_cursor():
     conn = snowflake.connector.connect()
     cur = conn.cursor()
 
-    # First query
     cur.execute("SELECT 1")
     assert cur.fetchone()[0] == 1
 
-    # Second query (should replace result set)
     cur.execute("SELECT 2")
     assert cur.fetchone()[0] == 2
 
-    # Third query with table creation
     cur.execute("CREATE TABLE test (id INT)")
     cur.execute("INSERT INTO test VALUES (42)")
     cur.execute("SELECT * FROM test")
@@ -203,9 +200,8 @@ def test_execute_after_close():
     cur.execute("SELECT 1")
     cur.close()
 
-    # This should raise an error (currently doesn't - potential bug!)
-    # with pytest.raises(snowflake.connector.errors.Error):
-    #     cur.execute("SELECT 2")
+    with pytest.raises(snowflake.connector.errors.InterfaceError, match="closed"):
+        cur.execute("SELECT 2")
 
 
 @mock_snowflake
@@ -223,7 +219,6 @@ def test_multiple_statements_last_result():
 
     cur.execute(sql)
 
-    # Last statement is SELECT COUNT(*), so result should be count
     result = cur.fetchone()
     assert result[0] == 2
 
@@ -381,7 +376,6 @@ def test_seed_table_with_large_dataset():
     cur.execute("SELECT COUNT(*) FROM large_table")
     assert cur.fetchone()[0] == 10000
 
-    # Verify data integrity
     cur.execute("SELECT MAX(id), MAX(value) FROM large_table")
     result = cur.fetchone()
     assert result[0] == 9999
@@ -398,8 +392,7 @@ def test_context_manager_cursor():
         result = cur.fetchone()
         assert result[0] == 1
 
-    # Cursor should be closed after context
-    # (Currently doesn't verify this - potential enhancement)
+    assert cur.is_closed()
 
 
 @mock_snowflake
@@ -410,7 +403,6 @@ def test_context_manager_connection():
         cur.execute("SELECT 1")
         assert cur.fetchone()[0] == 1
 
-    # Connection should be closed after context
     assert conn.is_closed()
 
 

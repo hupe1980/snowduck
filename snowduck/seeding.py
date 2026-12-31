@@ -1,99 +1,122 @@
-"""Data seeding utilities for SnowDuck - making test data easy!"""
+"""Load local fixtures in one typed batch."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
+from uuid import uuid4
 
-import pandas as pd
+import pyarrow as pa
+
+from .connector.connection import Connection
+
+
+def quote_identifier(name: str) -> str:
+    if not name or "\0" in name:
+        raise ValueError("Expected a non-empty identifier")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _prepare_fixture(batch: pa.Table) -> tuple[pa.Table, str]:
+    """Project nested Arrow fields as JSON before DuckDB can infer native lists."""
+    fields = []
+    has_casts = False
+    for i, field in enumerate(batch.schema):
+        name = quote_identifier(field.name)
+        dtype = field.type
+        logical = None
+        if pa.types.is_timestamp(dtype):
+            try:
+                converted = batch.column(i).cast(
+                    pa.timestamp("us", tz=dtype.tz), safe=True
+                )
+            except pa.ArrowInvalid as exc:
+                raise ValueError(
+                    f"{field.name} cannot be represented at microsecond precision"
+                ) from exc
+            batch = batch.set_column(
+                i, pa.field(field.name, converted.type), converted.chunks
+            )
+            if dtype.tz:
+                logical = "TIMESTAMP_LTZ"
+        elif pa.types.is_unsigned_integer(dtype):
+            # All uint64 values fit NUMBER(20,0), including those above BIGINT.
+            target = pa.decimal128(20, 0) if pa.types.is_uint64(dtype) else pa.int64()
+            batch = batch.set_column(
+                i, pa.field(field.name, target), batch.column(i).cast(target).chunks
+            )
+        elif (
+            pa.types.is_list(dtype)
+            or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)
+        ):
+            logical = "ARRAY"
+        elif pa.types.is_struct(dtype) or pa.types.is_map(dtype):
+            if pa.types.is_map(dtype) and not (
+                pa.types.is_string(dtype.key_type)
+                or pa.types.is_large_string(dtype.key_type)
+            ):
+                raise ValueError(f"{field.name} requires string object keys")
+            logical = "OBJECT"
+        has_casts |= logical is not None
+        fields.append(f"{name}::{logical} AS {name}" if logical else name)
+    return batch, ", ".join(fields) if has_casts else "*"
+
+
+@contextmanager
+def registered(conn: Connection, data: pa.Table) -> Iterator[str]:
+    """Keep the replacement scan alive only for the statement that uses it."""
+    data, projection = _prepare_fixture(data)
+    name = "_fixture_" + uuid4().hex
+    with conn.lock:
+        # Register and remove the view in the same transaction. Otherwise a
+        # rollback can resurrect an old fixture pointing to a Python object.
+        conn.begin_write()
+        conn._duck_conn.register(name, data)
+        try:
+            yield f"SELECT {projection} FROM {name}"
+        finally:
+            conn._duck_conn.unregister(name)
+
+
+def _target(conn: Connection, parts: list[str]) -> tuple[str, bool]:
+    if not 1 <= len(parts) <= 3:
+        raise ValueError("Use table, schema.table or database.schema.table")
+    name = parts[-1]
+    schema = parts[-2] if len(parts) > 1 else conn.schema or ""
+    database = parts[-3] if len(parts) > 2 else conn.database or ""
+    temporary = conn.temporary.get(name.upper()) == (database.upper(), schema.upper())
+    return ".".join(quote_identifier(part) for part in parts), temporary
 
 
 def seed_table(
-    conn: Any,
-    table_name: str,
-    data: pd.DataFrame | dict[str, list[Any]] | list[dict[str, Any]],
-    drop_if_exists: bool = True,
+    conn: Connection, table_name: str, data: Any, drop_if_exists: bool = True
 ) -> int:
+    """Create a table from a mapping of columns, records, Arrow table or DataFrame.
+
+    Dotted names select a schema or database. Existing tables are replaced
+    atomically by default. Pass drop_if_exists=False to fail on a name clash.
     """
-    Seed a table with data from a pandas DataFrame or dict.
-
-    This is the recommended way to create test fixtures in SnowDuck!
-
-    Args:
-        conn: SnowDuck connection object
-        table_name: Name of the table to create/populate
-        data: Data as pandas DataFrame, dict of lists, or list of dicts
-        drop_if_exists: If True, drops existing table first (default: True)
-
-    Returns:
-        Number of rows inserted
-
-    Example:
-        >>> import snowflake.connector
-        >>> from snowduck import seed_table
-        >>>
-        >>> conn = snowflake.connector.connect()
-        >>>
-        >>> # From dict of lists
-        >>> seed_table(conn, 'employees', {
-        ...     'id': [1, 2, 3],
-        ...     'name': ['Alice', 'Bob', 'Carol'],
-        ...     'salary': [95000, 75000, 105000]
-        ... })
-        >>>
-        >>> # From pandas DataFrame
-        >>> import pandas as pd
-        >>> df = pd.DataFrame({'id': [1, 2], 'value': [10, 20]})
-        >>> seed_table(conn, 'test_data', df)
-    """
-    cursor = conn.cursor()
-
-    # Convert to DataFrame if needed
+    if not isinstance(drop_if_exists, bool):
+        raise TypeError("drop_if_exists must be a boolean")
     if isinstance(data, dict):
-        df = pd.DataFrame(data)
+        batch = pa.table(data)
     elif isinstance(data, list):
-        df = pd.DataFrame(data)
+        names = dict.fromkeys(key for row in data for key in row)
+        batch = pa.table({name: [row.get(name) for row in data] for name in names})
+    elif isinstance(data, pa.Table):
+        batch = data
     else:
-        df = data
-
-    if len(df) == 0:
+        batch = pa.Table.from_pandas(data, preserve_index=False)
+    if not batch.num_rows:
         raise ValueError("Cannot seed table with empty data")
-
-    # Drop existing table if requested
-    if drop_if_exists:
-        cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
-
-    # Build CREATE TABLE AS SELECT FROM VALUES
-    # This is the most reliable approach for all data types
-    rows = []
-    for _, row in df.iterrows():
-        values = []
-        for _, value in row.items():
-            if pd.isna(value):
-                values.append("NULL")
-            elif isinstance(value, (int, float)):
-                values.append(str(value))
-            elif isinstance(value, bool):
-                values.append("TRUE" if value else "FALSE")
-            elif isinstance(value, pd.Timestamp):
-                values.append(f"'{value.strftime('%Y-%m-%d %H:%M:%S')}'::TIMESTAMP")
-            else:
-                # String - escape single quotes
-                escaped = str(value).replace("'", "''")
-                values.append(f"'{escaped}'")
-        rows.append(f"({', '.join(values)})")
-
-    # Build column list
-    columns = ", ".join(df.columns)
-
-    # Build VALUES rows
-    values_rows = ",\n            ".join(rows)
-
-    # Create table
-    sql = f"""
-        CREATE TABLE {table_name} AS
-        SELECT * FROM (VALUES
-            {values_rows}
-        ) AS t({columns})
-    """
-
-    cursor.execute(sql)
-
-    return len(df)
+    columns = [name.upper() for name in batch.column_names]
+    if len(set(columns)) != len(columns):
+        raise ValueError("Duplicate column name after case folding")
+    parts = table_name.upper().split(".")
+    replace = " OR REPLACE" if drop_if_exists else ""
+    with conn.lock:
+        target, temporary = _target(conn, parts)
+        kind = "TEMP TABLE" if temporary else "TABLE"
+        with registered(conn, batch.rename_columns(columns)) as source:
+            conn.cursor().execute(f"CREATE{replace} {kind} {target} AS {source}")
+    return int(batch.num_rows)

@@ -46,21 +46,19 @@ def test_show_columns(conn):
 
 
 def test_bare_array_column_is_json(conn):
-    """Snowflake ARRAY is untyped; it must not become a typed DuckDB list."""
+    """JSON storage preserves the declared Snowflake type in the catalog."""
     with conn.cursor() as cur:
         cur.execute("CREATE OR REPLACE TABLE arr_t (tags ARRAY, o OBJECT, v VARIANT)")
-        # DuckDB stores all three as JSON ...
         cur.execute(
             "SELECT data_type FROM system.information_schema.columns "
             "WHERE table_name = 'ARR_T' ORDER BY ordinal_position"
         )
         assert [row[0] for row in cur.fetchall()] == ["JSON", "JSON", "JSON"]
-        # ... and INFORMATION_SCHEMA reports the Snowflake type for them.
         cur.execute(
             "SELECT data_type FROM information_schema.columns "
             "WHERE table_name = 'ARR_T' ORDER BY ordinal_position"
         )
-        assert [row[0] for row in cur.fetchall()] == ["VARIANT"] * 3
+        assert [row[0] for row in cur.fetchall()] == ["ARRAY", "OBJECT", "VARIANT"]
 
 
 def test_explicit_typed_array_is_preserved(conn):

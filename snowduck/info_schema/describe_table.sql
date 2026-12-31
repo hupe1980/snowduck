@@ -3,6 +3,7 @@ SELECT
     CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')'
          WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
          WHEN data_type = 'TIMESTAMP_NTZ' THEN 'TIMESTAMP_NTZ(9)'
+         WHEN data_type = 'TIMESTAMP_LTZ' THEN 'TIMESTAMP_LTZ(9)'
          WHEN data_type = 'TIMESTAMP_TZ' THEN 'TIMESTAMP_TZ(9)'
          WHEN data_type = 'TIME' THEN 'TIME(9)'
          WHEN data_type = 'BINARY' THEN 'BINARY(8388608)'
@@ -14,6 +15,7 @@ SELECT
         SELECT 1 FROM duckdb_constraints() k
         WHERE k.constraint_type = 'PRIMARY KEY'
           AND upper(k.database_name) = upper('{database}')
+          AND upper(k.schema_name) = upper('{schema}')
           AND upper(k.table_name) = upper('{table}')
           AND list_contains(k.constraint_column_names, column_name)
     ) THEN 'Y' ELSE 'N' END AS "primary key",
@@ -21,6 +23,7 @@ SELECT
         SELECT 1 FROM duckdb_constraints() k
         WHERE k.constraint_type = 'UNIQUE'
           AND upper(k.database_name) = upper('{database}')
+          AND upper(k.schema_name) = upper('{schema}')
           AND upper(k.table_name) = upper('{table}')
           AND list_contains(k.constraint_column_names, column_name)
     ) THEN 'Y' ELSE 'N' END AS "unique key",

@@ -6,7 +6,10 @@ from snowduck.server import SessionManager
 class MockConnection:
     """Mock class for Connection to use in tests."""
 
-    pass
+    closed = False
+
+    def close(self):
+        self.closed = True
 
 
 @pytest.fixture

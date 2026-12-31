@@ -1,78 +1,64 @@
-"""HTTP request handlers for Internal Connector API.
-
-These endpoints are NOT part of the public Snowflake REST API.
-They are reverse-engineered from snowflake-connector-python to provide
-compatibility with official Snowflake drivers.
-
-Handlers:
-    login_request: POST /session/v1/login-request
-    session: POST/GET /session
-    query_request: POST /queries/v1/query-request
-    abort_request: POST /queries/v1/abort-request
-    heartbeat_request: POST /session/heartbeat-request
-    telemetry_send: POST /telemetry/send
-"""
+"""Session and query endpoints used by local Snowflake drivers."""
 
 from __future__ import annotations
 
 import gzip
 import json
-import logging
 import os
 import secrets
 from base64 import b64encode
 from typing import TYPE_CHECKING, Any
 
+import duckdb
 import snowflake.connector
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
-from ...connector import describe_as_rowtype
+from ...connector.connection import SESSION_SETTINGS
 from ..arrow import to_ipc, to_sf
 from ..serializers import serialize_rowset
-from ..shared import ServerError, session_manager, shared_connector
+from ..shared import ServerError
+from ..sql_api.types import bindings
 
 if TYPE_CHECKING:
     from starlette.requests import Request
 
-logger = logging.getLogger(__name__)
-
-
-# =============================================================================
-# Authentication Handlers
-# =============================================================================
-
 
 async def login_request(request: "Request") -> JSONResponse:
-    """Handle login requests and create a new session.
-
-    POST /session/v1/login-request
-
-    Creates a session token for subsequent API calls.
-
-    Query Parameters:
-        databaseName: Optional database context
-        schemaName: Optional schema context
-    """
+    """Open a driver session with the requested database, schema and settings."""
     database = request.query_params.get("databaseName")
     schema = request.query_params.get("schemaName")
 
-    body = await request.body()
-    if request.headers.get("Content-Encoding") == "gzip":
-        body = gzip.decompress(body)
-
-    # Parse body for future validation
-    _ = json.loads(body)
-
+    try:
+        body = await request.body()
+        if request.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+        payload = json.loads(body)
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("data", {}), dict
+        ):
+            raise ValueError("Invalid login payload")
+        connection = await run_in_threadpool(
+            request.app.state.engine.connect,
+            database,
+            schema,
+            session_parameters=payload.get("data", {}).get("SESSION_PARAMETERS"),
+        )
+    except (ValueError, TypeError, OSError, EOFError):
+        return JSONResponse(
+            {"code": "390100", "message": "Invalid login request", "success": False}
+        )
     token = secrets.token_urlsafe(32)
-    connection = shared_connector.connect(database, schema)
-    session_manager.create_session(token, connection)
+    request.app.state.sessions.create_session(token, connection)
 
     return JSONResponse(
         {
             "data": {
                 "token": token,
-                "parameters": [{"name": "AUTOCOMMIT", "value": True}],
+                "parameters": [
+                    {"name": "AUTOCOMMIT", "value": connection.autocommit_enabled},
+                    {"name": "TIMEZONE", "value": connection.timezone},
+                ],
             },
             "success": True,
         }
@@ -80,31 +66,23 @@ async def login_request(request: "Request") -> JSONResponse:
 
 
 async def session(request: "Request") -> JSONResponse:
-    """Handle session management.
-
-    GET: Returns session info
-    POST: Delete session if ?delete=true
-    """
+    """Read the session or close it when the driver requests deletion."""
     token = request.state.token
 
-    # Handle GET for session info
     if request.method == "GET":
         return await get_session_info(request)
 
-    if bool(request.query_params.get("delete")):
-        session_manager.delete_session(token)
+    if request.query_params.get("delete", "").lower() == "true":
+        request.app.state.sessions.delete_session(token)
 
     return JSONResponse({"data": None, "code": None, "message": None, "success": True})
 
 
 async def get_session_info(request: "Request") -> JSONResponse:
-    """Get current session information.
-
-    GET /session
-    """
+    """Return settings for the current session."""
     token = request.state.token
 
-    if not session_manager.session_exists(token):
+    if not request.app.state.sessions.session_exists(token):
         return JSONResponse(
             {
                 "data": None,
@@ -115,36 +93,21 @@ async def get_session_info(request: "Request") -> JSONResponse:
             status_code=401,
         )
 
-    conn = session_manager.get_session(token)
-
-    # Get current database/schema
-    database = None
-    schema = None
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT current_database(), current_schema()")
-        result = cursor.fetchone()
-        if isinstance(result, tuple):
-            database = result[0]
-            schema = result[1]
-        cursor.close()
-    except Exception:
-        pass
+    conn = request.app.state.sessions.get_session(token)
 
     return JSONResponse(
         {
             "data": {
-                "sessionId": token[:16] + "...",
-                "masterToken": token,
+                "sessionId": str(conn.session_id),
                 "idToken": None,
                 "valid": True,
-                "database": database,
-                "schema": schema,
-                "warehouse": None,
-                "role": None,
+                "database": conn.database,
+                "schema": conn.schema,
+                "warehouse": conn.warehouse,
+                "role": conn.role,
                 "parameters": [
-                    {"name": "AUTOCOMMIT", "value": True},
-                    {"name": "TIMEZONE", "value": "UTC"},
+                    {"name": "AUTOCOMMIT", "value": conn.autocommit_enabled},
+                    {"name": "TIMEZONE", "value": conn.timezone},
                     {"name": "DATE_OUTPUT_FORMAT", "value": "YYYY-MM-DD"},
                     {"name": "TIME_OUTPUT_FORMAT", "value": "HH24:MI:SS"},
                     {
@@ -161,13 +124,10 @@ async def get_session_info(request: "Request") -> JSONResponse:
 
 
 async def heartbeat_request(request: "Request") -> JSONResponse:
-    """Handle session heartbeat.
-
-    POST /session/heartbeat-request
-    """
+    """Check whether the session still exists."""
     token = request.state.token
 
-    if not session_manager.session_exists(token):
+    if not request.app.state.sessions.session_exists(token):
         return JSONResponse(
             {
                 "data": None,
@@ -189,10 +149,7 @@ async def heartbeat_request(request: "Request") -> JSONResponse:
 
 
 async def authenticator_request(request: "Request") -> JSONResponse:
-    """Return available authentication methods.
-
-    POST /session/authenticator-request
-    """
+    """Advertise password authentication to the driver."""
     return JSONResponse(
         {
             "data": {
@@ -207,13 +164,10 @@ async def authenticator_request(request: "Request") -> JSONResponse:
 
 
 async def set_session_parameters(request: "Request") -> JSONResponse:
-    """Set session parameters.
-
-    POST /session/parameters
-    """
+    """Apply driver session settings."""
     token = request.state.token
 
-    if not session_manager.session_exists(token):
+    if not request.app.state.sessions.session_exists(token):
         return JSONResponse(
             {
                 "data": None,
@@ -224,47 +178,73 @@ async def set_session_parameters(request: "Request") -> JSONResponse:
             status_code=401,
         )
 
-    body = await request.body()
-    if request.headers.get("Content-Encoding") == "gzip":
-        body = gzip.decompress(body)
-
-    body_json = json.loads(body)
-    parameters = body_json.get("parameters", [])
-
-    conn = session_manager.get_session(token)
-
-    # Process each parameter
-    applied = []
-    for param in parameters:
-        name = param.get("name", "").upper()
-        value = param.get("value")
-
-        try:
-            if name in (
-                "TIMEZONE",
-                "DATE_OUTPUT_FORMAT",
-                "TIME_OUTPUT_FORMAT",
-                "TIMESTAMP_OUTPUT_FORMAT",
-                "QUERY_TAG",
+    conn = request.app.state.sessions.get_session(token)
+    lock = request.app.state.sessions.get_lock(token)
+    try:
+        body = await request.body()
+        if request.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+        payload = json.loads(body)
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("parameters"), list
+        ):
+            raise ValueError("Expected a parameters list")
+        values: dict[str, Any] = {}
+        for param in payload["parameters"]:
+            if (
+                not isinstance(param, dict)
+                or not isinstance(param.get("name"), str)
+                or "value" not in param
             ):
-                applied.append({"name": name, "value": value, "status": "accepted"})
-            elif name == "USE_DATABASE":
-                cursor = conn.cursor()
-                cursor.execute(f"USE {value}")
-                cursor.close()
-                applied.append({"name": name, "value": value, "status": "applied"})
-            elif name == "USE_SCHEMA":
-                cursor = conn.cursor()
-                cursor.execute(f"USE SCHEMA {value}")
-                cursor.close()
-                applied.append({"name": name, "value": value, "status": "applied"})
-            else:
-                applied.append({"name": name, "value": value, "status": "ignored"})
-        except Exception as e:
-            applied.append(
-                {"name": name, "value": value, "status": "error", "message": str(e)}
-            )
+                raise ValueError("Invalid parameter entry")
+            name = param["name"].upper()
+            if not name or name in values:
+                raise ValueError("Expected unique parameter names")
+            values[name] = param["value"]
 
+        async with lock:
+            # Apply the group once. An invalid setting must not commit earlier DML.
+            if values.keys() & {"USE_DATABASE", "USE_SCHEMA"}:
+                if len(values) != 1:
+                    raise ValueError("Change database or schema separately")
+                name, value = next(iter(values.items()))
+                if not isinstance(value, str) or not value.isidentifier():
+                    raise ValueError("Expected an unquoted identifier")
+                method = (
+                    conn.use_database if name == "USE_DATABASE" else conn.use_schema
+                )
+                await run_in_threadpool(method, value)
+            else:
+                changes: dict[str, str | None] = {
+                    k: str(v) for k, v in values.items() if k in SESSION_SETTINGS
+                }
+                await run_in_threadpool(conn.apply_settings, changes)
+    except (
+        ValueError,
+        TypeError,
+        OSError,
+        EOFError,
+        duckdb.Error,
+        snowflake.connector.errors.Error,
+    ):
+        return JSONResponse(
+            {
+                "data": None,
+                "code": "001003",
+                "message": "Invalid session settings",
+                "success": False,
+            }
+        )
+    applied = [
+        {
+            "name": name,
+            "value": value,
+            "status": "applied"
+            if name in SESSION_SETTINGS or name in ("USE_DATABASE", "USE_SCHEMA")
+            else "ignored",
+        }
+        for name, value in values.items()
+    ]
     return JSONResponse(
         {
             "data": {"parameters": applied},
@@ -276,13 +256,10 @@ async def set_session_parameters(request: "Request") -> JSONResponse:
 
 
 async def renew_session(request: "Request") -> JSONResponse:
-    """Renew session token.
-
-    POST /session/token-request
-    """
+    """Renew the session token."""
     token = request.state.token
 
-    if not session_manager.session_exists(token):
+    if not request.app.state.sessions.session_exists(token):
         return JSONResponse(
             {
                 "data": None,
@@ -307,51 +284,42 @@ async def renew_session(request: "Request") -> JSONResponse:
     )
 
 
-# =============================================================================
-# Query Handlers
-# =============================================================================
-
-
 async def query_request(request: "Request") -> JSONResponse:
-    """Execute SQL query.
-
-    POST /queries/v1/query-request
-
-    Request Body:
-        sqlText: SQL statement
-        queryResultFormat: "arrow" or "json"
-    """
+    """Execute SQL in the driver session and return inline Arrow or JSON rows."""
     token = request.state.token
-    conn = session_manager.get_session(token)
-    lock = session_manager.get_lock(token)
+    conn = request.app.state.sessions.get_session(token)
+    lock = request.app.state.sessions.get_lock(token)
 
-    body = await request.body()
-    if request.headers.get("Content-Encoding") == "gzip":
-        body = gzip.decompress(body)
-
-    body_json = json.loads(body)
-    sql_text = body_json["sqlText"]
-    query_result_format = _detect_result_format(request, body_json)
-
-    logger.debug("query-request body: %s", body_json)
+    try:
+        body = await request.body()
+        if request.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+        payload = json.loads(body)
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("sqlText"), str)
+            or not payload["sqlText"].strip()
+        ):
+            raise ValueError("Missing sqlText")
+        params = bindings(payload.get("bindings", {}))
+        query_result_format = _detect_result_format(request, payload)
+    except (ValueError, TypeError, OSError, EOFError):
+        return JSONResponse(
+            {
+                "data": {"errorCode": "001003", "sqlState": "42000"},
+                "code": "001003",
+                "message": "Invalid query request or bindings",
+                "success": False,
+            }
+        )
 
     async with lock:
         try:
-            logger.debug("Executing SQL: %s", sql_text)
-            cur = await run_in_threadpool(conn.cursor().execute, sql_text)
-            describe_results = cur.describe_last_sql()
-            overrides = None
-            if cur.last_table_name and conn.database and conn.schema:
-                columns = conn.get_column_metadata(cur.last_table_name)
-                overrides = {c["name"]: c for c in columns}
-
-            rowtype = describe_as_rowtype(
-                describe_results,
-                database=conn.database,
-                schema=conn.schema,
-                table=cur.last_table_name,
-                overrides=overrides,
+            cur = await run_in_threadpool(
+                conn.cursor().execute, payload["sqlText"], params
             )
+            rowtype = cur.rowtype
+            data = _build_query_response(cur, conn, rowtype, query_result_format)
         except snowflake.connector.errors.ProgrammingError as e:
             code = f"{e.errno:06d}"
             return JSONResponse(
@@ -362,23 +330,20 @@ async def query_request(request: "Request") -> JSONResponse:
                     "success": False,
                 }
             )
-        except Exception as e:
+        except Exception:
             # Never surface a query failure as a 5xx: the Snowflake connector
             # classifies every 5xx as retryable and will silently re-execute the
             # statement until the network timeout expires. Report it the way
             # Snowflake does - HTTP 200 with success=False - so the driver raises
             # immediately instead of hanging.
-            logger.exception("Unhandled error during query: %s", sql_text)
             return JSONResponse(
                 {
                     "data": {"errorCode": "261000", "sqlState": "42000"},
                     "code": "261000",
-                    "message": f"{type(e).__name__}: {e}",
+                    "message": "Query processing failed",
                     "success": False,
                 }
             )
-
-    data = _build_query_response(cur, conn, rowtype, query_result_format)
 
     return JSONResponse(
         {
@@ -391,13 +356,9 @@ async def query_request(request: "Request") -> JSONResponse:
 
 
 async def get_query_result(request: "Request") -> JSONResponse:
-    """Get query results by query ID.
-
-    GET /queries/v1/query-request/{queryId}
-    """
+    """Report a missing result because only the SQL API retains handles."""
     query_id = request.path_params.get("queryId")
 
-    # In snowduck, all queries are synchronous
     return JSONResponse(
         {
             "data": {"errorCode": "000709", "sqlState": "02000"},
@@ -410,30 +371,18 @@ async def get_query_result(request: "Request") -> JSONResponse:
 
 
 async def abort_request(request: "Request") -> JSONResponse:
-    """Abort running query.
-
-    POST /queries/v1/abort-request
-    """
+    """Acknowledge cancellation. Inline execution cannot be interrupted."""
     return JSONResponse({"success": True})
 
 
-# =============================================================================
-# Telemetry Handlers
-# =============================================================================
-
-
 async def telemetry_send(request: "Request") -> JSONResponse:
-    """Receive telemetry data.
-
-    POST /telemetry/send
-    """
+    """Validate and discard driver telemetry."""
     try:
         body = await request.body()
         if request.headers.get("Content-Encoding") == "gzip":
             body = gzip.decompress(body)
 
-        body_json = json.loads(body)
-        logger.debug("Received telemetry data: %s", body_json)
+        json.loads(body)
 
         return JSONResponse({"success": True, "message": "Telemetry data received."})
     except Exception as e:
@@ -444,31 +393,31 @@ async def telemetry_send(request: "Request") -> JSONResponse:
         ) from None
 
 
-# =============================================================================
-# Helper Functions
-# =============================================================================
-
-
 def _detect_result_format(request: "Request", body_json: dict[str, Any]) -> str:
     """Detect query result format from request."""
-    query_result_format = body_json.get("queryResultFormat")
+    params = body_json.get("parameters", {})
+    if not isinstance(params, dict):
+        raise ValueError("Invalid statement parameters")
+    requested = body_json.get("queryResultFormat") or params.get(
+        "PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"
+    )
+    if requested is not None:
+        if not isinstance(requested, str) or requested.lower() not in ("arrow", "json"):
+            raise ValueError("Expected Arrow or JSON")
+        return requested.lower()
 
-    if not query_result_format:
-        accept = request.headers.get("Accept", "").lower()
-        user_agent = request.headers.get("User-Agent", "").lower()
-        json_user_agents = [
-            "snowflake-connector-nodejs",
-            "snowflake-vsc",
-            "snowflake vscode",
-        ]
-        if "application/json" in accept or any(
-            tok in user_agent for tok in json_user_agents
-        ):
-            query_result_format = "json"
-        else:
-            query_result_format = "arrow"
-
-    return query_result_format
+    accept = request.headers.get("Accept", "").lower()
+    user_agent = request.headers.get("User-Agent", "").lower()
+    json_user_agents = [
+        "snowflake-connector-nodejs",
+        "snowflake-vsc",
+        "snowflake vscode",
+    ]
+    if "application/json" in accept or any(
+        tok in user_agent for tok in json_user_agents
+    ):
+        return "json"
+    return "arrow"
 
 
 def _build_query_response(
@@ -476,7 +425,10 @@ def _build_query_response(
 ) -> dict[str, Any]:
     """Build query response data."""
     data = {
-        "parameters": [],
+        "parameters": [
+            {"name": "AUTOCOMMIT", "value": conn.autocommit_enabled},
+            {"name": "TIMEZONE", "value": conn.timezone},
+        ],
         "rowtype": rowtype,
         "rowset": [],
         "total": 0,
@@ -487,12 +439,12 @@ def _build_query_response(
         "schema": conn._schema or "",
         "finalDatabaseName": conn._database or "",
         "finalSchemaName": conn._schema or "",
-        "finalRoleName": "SYSADMIN",
+        "finalRoleName": conn.role,
         "chunkHeaders": None,
         "qrmk": None,
     }
 
-    if cur._arrow_table:
+    if cur._arrow_table is not None:
         if query_result_format == "arrow":
             batch_bytes = to_ipc(to_sf(cur._arrow_table, rowtype))
             rowset_b64 = b64encode(batch_bytes).decode("utf-8")
@@ -502,7 +454,7 @@ def _build_query_response(
             data["returned"] = cur.rowcount
         else:
             # JSON/native format
-            rows = serialize_rowset(cur.fetchall())
+            rows = serialize_rowset(cur.fetchall(), rowtype)
             chunk_size = int(os.getenv("SNOWDUCK_CHUNK_SIZE", "1000"))
 
             if chunk_size > 0 and len(rows) > chunk_size:

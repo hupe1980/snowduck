@@ -1,167 +1,87 @@
-"""Type conversion utilities for SQL API.
+"""Wire values for the SQL API and positional connector bindings."""
 
-Maps between DuckDB/Python types and Snowflake type system for
-proper result metadata generation.
-"""
-
-from __future__ import annotations
-
+import json
+import math
+from datetime import date, datetime, time, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-# Mapping from DuckDB/Python types to Snowflake types
-TYPE_MAP = {
-    "INTEGER": "FIXED",
-    "INT": "FIXED",
-    "BIGINT": "FIXED",
-    "SMALLINT": "FIXED",
-    "TINYINT": "FIXED",
-    "HUGEINT": "FIXED",
-    "UBIGINT": "FIXED",
-    "UINTEGER": "FIXED",
-    "USMALLINT": "FIXED",
-    "UTINYINT": "FIXED",
-    "NUMBER": "FIXED",
-    "DECIMAL": "FIXED",
-    "NUMERIC": "FIXED",
-    "FLOAT": "REAL",
-    "DOUBLE": "REAL",
-    "REAL": "REAL",
-    "VARCHAR": "TEXT",
-    "STRING": "TEXT",
-    "TEXT": "TEXT",
-    "CHAR": "TEXT",
-    "DATE": "DATE",
-    "TIMESTAMP": "TIMESTAMP_NTZ",
-    "TIMESTAMP_NS": "TIMESTAMP_NTZ",
-    "TIMESTAMP_MS": "TIMESTAMP_NTZ",
-    "TIMESTAMP_S": "TIMESTAMP_NTZ",
-    "TIMESTAMPTZ": "TIMESTAMP_TZ",
-    "TIME": "TIME",
-    "BOOLEAN": "BOOLEAN",
-    "BOOL": "BOOLEAN",
-    "BLOB": "BINARY",
-    "BYTEA": "BINARY",
-    "JSON": "VARIANT",
-    "LIST": "ARRAY",
-    "ARRAY": "ARRAY",
-    "STRUCT": "OBJECT",
-    "MAP": "OBJECT",
-}
+
+def bindings(data: Any) -> tuple[Any, ...] | None:
+    if not isinstance(data, dict) or set(data) != {
+        str(i + 1) for i in range(len(data))
+    }:
+        raise ValueError("Bindings must use contiguous positions starting at 1")
+    return tuple(_convert(data[str(i + 1)]) for i in range(len(data))) or None
 
 
-def type_code_to_name(type_code: int | str | type) -> str:
-    """Convert type to Snowflake type name.
-
-    Args:
-        type_code: Type code (int), type name (str), or type class
-
-    Returns:
-        Snowflake type name string
-    """
-    # Handle type objects directly
-    if isinstance(type_code, type):
-        type_str = type_code.__name__.upper()
-    else:
-        type_str = str(type_code).upper()
-
-    # Check for exact match or partial match
-    for key, value in TYPE_MAP.items():
-        if key in type_str:
-            return value
-
-    return "TEXT"
-
-
-def build_row_type(description: list[Any]) -> list[dict[str, Any]]:
-    """Build row type metadata from cursor description.
-
-    Converts DuckDB/snowduck cursor description to Snowflake-compatible
-    column metadata format.
-
-    Args:
-        description: Cursor description list (ResultMetadata or tuples)
-
-    Returns:
-        List of column metadata dictionaries
-    """
-    from snowflake.connector.cursor import ResultMetadata
-
-    row_types = []
-    for col in description:
-        # Handle ResultMetadata objects (snowduck cursor)
-        if isinstance(col, ResultMetadata):
-            row_types.append(
-                {
-                    "name": col.name,
-                    "type": type_code_to_name(col.type_code),
-                    "length": col.internal_size or 0,
-                    "precision": col.precision or 0,
-                    "scale": col.scale or 0,
-                    "nullable": col.is_nullable
-                    if col.is_nullable is not None
-                    else True,
-                }
-            )
-        # Handle tuple format (regular DBAPI cursor)
-        elif isinstance(col, (tuple, list)):
-            if len(col) >= 2:
-                name = col[0]
-                type_info = col[1]
-                null_ok = col[5] if len(col) > 5 else True
-            else:
-                name = str(col[0]) if col else "column"
-                type_info = "TEXT"
-                null_ok = True
-
-            row_types.append(
-                {
-                    "name": str(name),
-                    "type": type_code_to_name(type_info),
-                    "length": 0,
-                    "precision": 0,
-                    "scale": 0,
-                    "nullable": null_ok if null_ok is not None else True,
-                }
-            )
-        else:
-            # Fallback for unknown formats
-            row_types.append(
-                {
-                    "name": str(col),
-                    "type": "TEXT",
-                    "length": 0,
-                    "precision": 0,
-                    "scale": 0,
-                    "nullable": True,
-                }
-            )
-
-    return row_types
+def _convert(item: Any) -> Any:
+    if not isinstance(item, dict) or "value" not in item:
+        raise ValueError("Each binding needs a type and value")
+    kind = str(item.get("type", "")).upper()
+    value = item["value"]
+    if isinstance(value, (list, dict)):
+        raise ValueError("Only scalar binds are supported")
+    if value is None:
+        return None
+    if kind in {"FIXED", "INTEGER", "BIGINT"}:
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation:
+            raise ValueError("Invalid numeric binding") from None
+        if (
+            not number.is_finite()
+            or number.adjusted() >= 38
+            or int(number.as_tuple().exponent) < -38
+        ):
+            raise ValueError("Numeric binding is out of range")
+        return int(number) if number == number.to_integral_value() else number
+    if kind in {"REAL", "FLOAT", "DOUBLE"}:
+        real = float(value)
+        if math.isfinite(real):
+            return real
+    if kind == "BOOLEAN":
+        flag = str(value).lower()
+        if flag in {"true", "1", "false", "0"}:
+            return flag in {"true", "1"}
+    if kind in {"TEXT", "VARCHAR", "STRING"}:
+        return str(value)
+    if kind == "BINARY":
+        return bytes.fromhex(str(value))
+    raise ValueError("Unsupported binding type or invalid value")
 
 
-def format_value(value: Any, nullable: bool = True) -> Any:
-    """Format a value for JSON response.
-
-    Args:
-        value: The value to format
-        nullable: If False, return "null" string instead of None
-
-    Returns:
-        Formatted value suitable for JSON
-    """
+def format_value(value: Any, nullable: bool = True) -> str | None:
     if value is None:
         return None if nullable else "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, datetime):
+        offset = value.utcoffset()
+        utc = (
+            value.astimezone(timezone.utc).replace(tzinfo=None)
+            if offset is not None
+            else value
+        )
+        diff = utc - datetime(1970, 1, 1)
+        stamp = str(
+            Decimal(diff.days * 86400 + diff.seconds)
+            + Decimal(diff.microseconds) / 1000000
+        )
+        return (
+            stamp
+            if offset is None
+            else f"{stamp} {1440 + int(offset.total_seconds() // 60)}"
+        )
+    if isinstance(value, date):
+        return str((value - date(1970, 1, 1)).days)
+    if isinstance(value, time):
+        return str(
+            Decimal(value.hour * 3600 + value.minute * 60 + value.second)
+            + Decimal(value.microsecond) / 1000000
+        )
+    if isinstance(value, bytes):
+        return value.hex().upper()
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, default=str)
     return str(value)
-
-
-def format_row(row: list[Any], nullable: bool = True) -> list[Any]:
-    """Format a row's values for JSON response.
-
-    Args:
-        row: List of values
-        nullable: If False, return "null" string instead of None
-
-    Returns:
-        Formatted row values
-    """
-    return [format_value(v, nullable) for v in row]

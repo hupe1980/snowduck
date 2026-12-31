@@ -1,5 +1,7 @@
 """Tests for Snowflake aggregate function compatibility."""
 
+import json
+
 import duckdb
 import pytest
 from sqlglot import parse_one
@@ -101,11 +103,14 @@ def test_array_agg(dialect_context):
     dialect = Dialect(context=dialect_context)
     transpiled = expression.sql(dialect=dialect)
 
+    from snowduck.macros import register_macros
+
     conn = duckdb.connect(":memory:")
+    register_macros(conn)
     res = conn.execute(transpiled).fetchone()
     # Result should be an array/list
-    assert len(res[0]) == 3
-    assert set(res[0]) == {1, 2, 3}
+    assert len(json.loads(res[0])) == 3
+    assert set(json.loads(res[0])) == {1, 2, 3}
 
 
 def test_percentile_cont(dialect_context):

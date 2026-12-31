@@ -1,61 +1,13 @@
-# SnowDuck - Modern Task Runner
-# Requires: just (https://github.com/casey/just)
-# Usage: just <recipe>
-
-# Default recipe (shown when running just with no arguments)
-default:
-    @just --list
-
-# Variables
 image_name := "snowduck"
 container_name := "snowduck-container"
 
-# Run all tests
-test:
-    pytest --maxfail=1 --disable-warnings -sv tests/
+# List available commands
+default:
+    @just --list
 
-# Run tests with coverage
-test-cov:
-    pytest --cov=snowduck --cov-report=html --cov-report=term tests/
-
-# Run tests in parallel
-test-parallel:
-    pytest -n auto tests/
-
-# Run specific test file
-test-file file:
-    pytest -sv tests/{{file}}
-
-# Run tests matching a pattern
-test-match pattern:
-    pytest -k "{{pattern}}" tests/
-
-# Run linter
-lint:
-    ruff check .
-
-# Run linter and fix issues
-lint-fix:
-    ruff check --fix .
-
-# Format code
-format:
-    ruff format .
-
-# Run mypy for type checking
-mypy:
-    mypy --strict snowduck
-
-# Report where sqlglot has caught up and a local rewrite can be deleted
-audit-upstream:
-    python scripts/audit_upstream.py
-
-# Run all quality checks (lint, format check, mypy, test)
-check: lint mypy test
-
-# Install dependencies
+# Install the locked project and development dependencies
 install:
-    uv sync
+    uv sync --locked
 
 # Update dependencies
 update:
@@ -63,11 +15,70 @@ update:
 
 # Add a new dependency
 add package:
-    uv add {{package}}
+    uv add {{quote(package)}}
 
 # Add a new dev dependency
 add-dev package:
-    uv add --dev {{package}}
+    uv add --dev {{quote(package)}}
+
+# Run all quality checks
+check: lint format-check mypy test
+
+# Run all tests
+test:
+    uv run --locked pytest -q tests/
+
+# Run tests with coverage
+test-cov:
+    uv run --locked pytest --cov=snowduck --cov-report=html --cov-report=term tests/
+
+# Run tests in parallel
+test-parallel:
+    uv run --locked --with pytest-xdist pytest -n auto tests/
+
+# Run a file relative to tests/
+test-file file:
+    uv run --locked pytest -sv tests/{{quote(file)}}
+
+# Run tests matching a pattern
+test-match pattern:
+    uv run --locked pytest -k {{quote(pattern)}} tests/
+
+# Check lint without changing files
+lint:
+    uv run --locked ruff check --no-fix .
+
+# Apply available lint fixes
+lint-fix:
+    uv run --locked ruff check --fix .
+
+# Check formatting
+format-check:
+    uv run --locked ruff format --check .
+
+# Format code
+format:
+    uv run --locked ruff format .
+
+# Run mypy for type checking
+mypy:
+    uv run --locked mypy --strict snowduck
+
+# Time cold and repeated operations with checked results
+bench:
+    uv run --locked python scripts/benchmark.py
+
+# Compare local SQL rewrites with upstream sqlglot
+audit-upstream:
+    uv run --locked python scripts/audit_upstream.py
+
+# Run the development server with live reload
+serve:
+    uv run --locked uvicorn snowduck.server:app --reload --host 127.0.0.1 --port 8000
+
+# Run a single server process so requests share session state
+serve-prod:
+    uv run --locked snowduck --host 127.0.0.1 --port 8000
 
 # Build Docker image
 docker-build:
@@ -75,60 +86,46 @@ docker-build:
 
 # Run Docker container
 docker-run:
-    docker run --rm -it -p 8000:8000 --name {{container_name}} {{image_name}}
+    docker run --rm -it -p 127.0.0.1:8000:8000 --name {{container_name}} {{image_name}}
 
-# Stop & remove running container
+# Stop and remove the running container
 docker-stop:
     -docker stop {{container_name}}
     -docker rm {{container_name}}
 
-# Clean up untagged Docker images
+# Remove the local SnowDuck image
 docker-clean:
-    docker image prune -f
+    docker image rm {{image_name}}
 
-# Full Docker rebuild (stop, clean, build, run)
-docker-rebuild: docker-stop docker-clean docker-build docker-run
+# Rebuild and restart the container
+docker-rebuild: docker-stop docker-build docker-run
 
-# Start the FastAPI server
-serve:
-    uvicorn snowduck.server:app --reload --host 0.0.0.0 --port 8000
-
-# Run the server in production mode
-serve-prod:
-    uvicorn snowduck.server:app --host 0.0.0.0 --port 8000 --workers 4
-
-# Clean Python cache files
+# Clear project caches and coverage reports
 clean:
-    find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-    find . -type f -name "*.pyc" -delete
-    find . -type f -name "*.pyo" -delete
-    find . -type d -name "*.egg-info" -exec rm -rf {} + 2>/dev/null || true
-    find . -type d -name ".pytest_cache" -exec rm -rf {} + 2>/dev/null || true
-    find . -type d -name ".ruff_cache" -exec rm -rf {} + 2>/dev/null || true
-    find . -type d -name ".mypy_cache" -exec rm -rf {} + 2>/dev/null || true
-    rm -rf htmlcov/ .coverage
+    find snowduck tests scripts -type d -name __pycache__ -prune -exec rm -rf {} +
+    find snowduck tests scripts -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+    rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage coverage.xml
 
 # Show project statistics
 stats:
-    @echo "=== Project Statistics ==="
     @echo "Lines of code (Python):"
     @find snowduck -name "*.py" | xargs wc -l | tail -1
-    @echo "\nTest files:"
+    @echo "Test files:"
     @find tests -name "test_*.py" | wc -l
-    @echo "\nTotal tests:"
-    @pytest --collect-only -q | tail -1
+    @uv run --locked pytest --collect-only -q tests/ | tail -1
 
-# Run benchmarks (if any)
-bench:
-    pytest tests/ -m benchmark --benchmark-only
-
-# Generate documentation
+# Check links, render the documentation and run the published examples
 docs:
-    @echo "Documentation generation not yet configured"
+    zola --root site check --skip-external-links
+    zola --root site build
+    uv run --locked python scripts/check_site.py
+
+# Preview the documentation locally
+docs-serve:
+    zola --root site serve
 
 # Initialize pre-commit hooks
 init-hooks:
-    @echo "Setting up git hooks..."
-    @echo "#!/bin/sh\njust lint\njust mypy" > .git/hooks/pre-commit
+    @printf '%s\n' '#!/bin/sh' 'exec just lint format-check mypy' > .git/hooks/pre-commit
     @chmod +x .git/hooks/pre-commit
     @echo "Pre-commit hook installed!"

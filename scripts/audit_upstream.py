@@ -1,54 +1,42 @@
-"""Report where SnowDuck's translation and plain sqlglot's now agree.
+"""Compare successful execution of reviewed constant queries with stock SQLGlot.
 
-SnowDuck carries local rewrites for Snowflake behaviour sqlglot did not model.
-sqlglot keeps catching up, and a local rewrite that upstream has since
-implemented is worse than useless: it is unmaintained duplicate code that
-overrides a tested implementation, and it silently stops matching upstream's
-behaviour as Snowflake's semantics are refined.
-
-This walks the conformance corpus, runs every statement twice - once through
-SnowDuck's dialect, once through sqlglot's stock Snowflake -> DuckDB path - and
-reports which ones now agree. Anything listed as AGREE is a candidate for
-deletion; anything listed as DIFFERS is either load-bearing or a bug.
-
-    python scripts/audit_upstream.py [-v]
+Report differences in physical DuckDB types and wire-independent values.
+Translation and execution failures are separate. A match suggests a candidate
+for review. Run the full conformance suite before removing a rewrite.
 """
 
 from __future__ import annotations
 
 import argparse
-import ast
+import json
 import pathlib
 import sys
 
 import duckdb
 import sqlglot
+from snowflake.connector.errors import ProgrammingError
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from snowduck.dialect import Dialect  # noqa: E402
 from snowduck.dialect.context import DialectContext  # noqa: E402
 from snowduck.info_schema import InfoSchemaManager  # noqa: E402
+from snowduck.macros import register_macros  # noqa: E402
 
 CONFORMANCE = pathlib.Path(__file__).resolve().parent.parent / "tests" / "conformance"
 
 
 def statements() -> list[str]:
-    """Every SELECT the conformance suite exercises."""
-    found: list[str] = []
-    for path in sorted(CONFORMANCE.glob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                text = node.value.strip()
-                if text.upper().startswith("SELECT ") and "\n" not in text:
-                    found.append(text)
-    return sorted(set(found))
+    path = CONFORMANCE / "reference" / "scalars.json"
+    return sorted({case["sql"] for case in json.loads(path.read_text())["cases"]})
 
 
 def _run(connection: duckdb.DuckDBPyConnection, sql: str) -> str:
     try:
-        return repr(connection.execute(sql).fetchall())
-    except Exception as exc:  # noqa: BLE001 - the message is the result
+        connection.execute(sql)
+        types = [str(column[1]) for column in connection.description]
+        return repr((types, connection.fetchall()))
+    except duckdb.Error as exc:
         return f"error: {str(exc).splitlines()[0][:70]}"
 
 
@@ -58,6 +46,7 @@ def main() -> int:
     args = parser.parse_args()
 
     connection = duckdb.connect()
+    register_macros(connection)
     dialect = Dialect(
         context=DialectContext(info_schema_manager=InfoSchemaManager(connection))
     )
@@ -70,17 +59,20 @@ def main() -> int:
         try:
             ours = sqlglot.parse_one(sql, read="snowflake").sql(dialect=dialect)
             theirs = sqlglot.transpile(sql, read="snowflake", write="duckdb")[0]
-        except Exception:  # noqa: BLE001
+        except (
+            sqlglot.errors.SqlglotError,
+            ValueError,
+            NotImplementedError,
+            ProgrammingError,
+        ):
             untranslatable.append(sql)
-            continue
-
-        if ours == theirs:
-            agree.append(sql)
             continue
 
         ours_result = _run(connection, ours)
         theirs_result = _run(connection, theirs)
-        if ours_result == theirs_result:
+        if ours_result.startswith("error:") and theirs_result.startswith("error:"):
+            untranslatable.append(sql)
+        elif ours_result == theirs_result:
             agree.append(sql)
         else:
             differs.append((sql, ours_result, theirs_result))
@@ -90,7 +82,7 @@ def main() -> int:
     print(f"  same result as plain sqlglot : {len(agree)}")
     print(f"  SnowDuck-specific behaviour  : {len(differs)}")
     if untranslatable:
-        print(f"  not translatable standalone  : {len(untranslatable)}")
+        print(f"  failed translation or both executions  : {len(untranslatable)}")
 
     if args.verbose and agree:
         print("\nAGREE - upstream now produces the same answer:")

@@ -112,3 +112,30 @@ def test_type_and_null_semantics(conn, sql, expected):
         assert actual is expected
         return
     assert actual == expected or str(actual) == str(expected)
+
+
+@pytest.mark.parametrize(
+    "expr, expected, precision, scale",
+    [
+        ("9007199254740993 / 1", "9007199254740993.000000", 22, 6),
+        ("1 / 2000000", "0.000001", 7, 6),
+        ("-1 / 2000000", "-0.000001", 7, 6),
+        ("1 / -2000000", "-0.000001", 7, 6),
+        ("0.1::NUMBER(5,5)/2", "0.05000000000", 11, 11),
+        ("0.0005/3", "0.0001666667", 11, 10),
+        ("1.20/3", "0.4000000", 8, 7),
+        ("1::NUMBER(5)/3", "0.333333", 11, 6),
+        ("1::NUMBER(38,18)/3", "0.333333333333333333", 38, 18),
+        ("1::NUMBER(38,0)/3", "0.333333", 38, 6),
+        ("NULL::NUMBER(5,4)/1", None, 11, 10),
+        ("DIV0NULL(NULL,0)", None, 24, 6),
+    ],
+)
+def test_exact_quotient(cursor, expr, expected, precision, scale):
+    for _ in range(2):
+        value = cursor.execute(f"SELECT {expr} AS ratio").fetchone()[0]
+        column = cursor.description[0]
+        assert (column.precision, column.scale) == (precision, scale)
+        assert (str(value) if value is not None else None) == expected
+    assert cursor.execute("SELECT 1::FLOAT/3").fetchone() == (1 / 3,)
+    assert cursor.rowtype[0]["type"] == "real"

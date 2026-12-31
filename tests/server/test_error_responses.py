@@ -52,4 +52,5 @@ def test_unhandled_error_is_not_retried(
         assert time.monotonic() - started < 5
         assert calls["n"] == 1, "statement was retried"
         assert not isinstance(exc.value, snowflake.connector.errors.InternalServerError)
-        assert "boom" in str(exc.value)
+        assert "Query processing failed" in str(exc.value)
+        assert "boom" not in str(exc.value)

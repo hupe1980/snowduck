@@ -251,47 +251,6 @@ class TestChannelStatus:
         assert result["last_error_offset_upper_bound"] == "offset123"
 
 
-class TestLRUCache:
-    """Unit tests for the LRU cache used for scoped tokens."""
-
-    def test_lru_cache_eviction(self) -> None:
-        """Test that LRU cache evicts oldest entries when full."""
-        from snowduck.server.streaming import _LRUCache
-
-        cache: _LRUCache = _LRUCache(maxsize=3)
-        cache["a"] = "1"
-        cache["b"] = "2"
-        cache["c"] = "3"
-
-        # Adding a 4th item should evict the oldest (a)
-        cache["d"] = "4"
-
-        assert "a" not in cache
-        assert "b" in cache
-        assert "c" in cache
-        assert "d" in cache
-
-    def test_lru_cache_access_updates_order(self) -> None:
-        """Test that accessing an item moves it to the end (most recent)."""
-        from snowduck.server.streaming import _LRUCache
-
-        cache: _LRUCache = _LRUCache(maxsize=3)
-        cache["a"] = "1"
-        cache["b"] = "2"
-        cache["c"] = "3"
-
-        # Access 'a' to make it most recent
-        cache["a"] = "1"
-
-        # Adding a 4th item should now evict 'b' (oldest)
-        cache["d"] = "4"
-
-        assert "a" in cache  # Still there because we accessed it
-        assert "b" not in cache  # Evicted
-        assert "c" in cache
-        assert "d" in cache
-
-
 # Integration tests for streaming API endpoints
 try:
     from starlette.testclient import TestClient

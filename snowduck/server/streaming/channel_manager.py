@@ -14,18 +14,13 @@ if TYPE_CHECKING:
 
 @dataclass
 class ChannelStatus:
-    """Status information for a streaming channel.
-
-    Field names match the official Snowpipe Streaming SDK ChannelStatus.
-    Reference: https://docs.snowflake.com/en/user-guide/snowpipe-streaming-sdk-python/reference/latest/api/snowflake/ingest/streaming/channel_status/index
-    """
+    """Per-channel status and committed offset in SDK format."""
 
     database_name: str
     schema_name: str
     pipe_name: str
     channel_name: str
     channel_status_code: str = "ACTIVE"
-    # SDK uses latest_committed_offset_token (not last_)
     latest_committed_offset_token: Optional[str] = None
     created_on_ms: int = field(default_factory=lambda: int(time.time() * 1000))
     rows_inserted: int = 0
@@ -37,24 +32,13 @@ class ChannelStatus:
     snowflake_avg_processing_latency_ms: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary for JSON response.
-
-        Field names match Snowflake's REST API format (from documentation):
-        https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api
-
-        Response fields:
-        - channel_status_code: Status code (e.g., "ACTIVE")
-        - last_committed_offset_token: Latest committed offset (REST API name)
-        - rows_inserted, rows_parsed, rows_error_count: Counters
-        - snowflake_avg_processing_latency_ms: Latency metric
-        """
+        """Translate the SDK offset field to its REST API name."""
         result = {
             "database_name": self.database_name,
             "schema_name": self.schema_name,
             "pipe_name": self.pipe_name,
             "channel_name": self.channel_name,
             "channel_status_code": self.channel_status_code,
-            # REST API uses last_committed_offset_token (documentation)
             "last_committed_offset_token": self.latest_committed_offset_token,
             "created_on_ms": self.created_on_ms,
             "rows_inserted": self.rows_inserted,
@@ -91,10 +75,7 @@ class Channel:
 
 
 class ChannelManager:
-    """Manages streaming channels for Snowpipe Streaming API.
-
-    Thread-safe implementation using a lock for channel operations.
-    """
+    """Serialize access to the local streaming channels."""
 
     def __init__(self) -> None:
         self._channels: dict[str, Channel] = {}
@@ -109,7 +90,6 @@ class ChannelManager:
 
     def _generate_continuation_token(self, channel: Channel) -> str:
         """Generate a continuation token for the channel."""
-        # Token encapsulates client and row sequencers
         return f"ct_{channel.key}_{channel.client_sequencer}_{channel.row_sequencer}_{secrets.token_urlsafe(8)}"
 
     def _make_key(
@@ -126,17 +106,11 @@ class ChannelManager:
         channel_name: str,
         offset_token: Optional[str] = None,
     ) -> Channel:
-        """
-        Open or reopen a channel.
-
-        If the channel already exists, bumps the client sequencer and returns it.
-        Otherwise creates a new channel.
-        """
+        """Open a channel and invalidate its previous continuation token."""
         key = self._make_key(database, schema, pipe, channel_name)
 
         with self._lock:
             if key in self._channels:
-                # Bump client sequencer for existing channel
                 channel = self._channels[key]
                 channel.client_sequencer += 1
                 channel.continuation_token = self._generate_continuation_token(channel)
@@ -144,7 +118,6 @@ class ChannelManager:
                     channel.status.latest_committed_offset_token = offset_token
                 return channel
 
-            # Create new channel
             status = ChannelStatus(
                 database_name=database.upper(),
                 schema_name=schema.upper(),
@@ -158,7 +131,7 @@ class ChannelManager:
                 pipe_name=pipe.upper(),
                 channel_name=channel_name.upper(),
                 status=status,
-                continuation_token="",  # Will be set below
+                continuation_token="",
             )
             channel.continuation_token = self._generate_continuation_token(channel)
             self._channels[key] = channel
@@ -185,18 +158,13 @@ class ChannelManager:
     def validate_continuation_token(
         self, database: str, schema: str, pipe: str, channel_name: str, token: str
     ) -> Channel | None:
-        """
-        Validate a continuation token and return the channel if valid.
-        Returns None if the token is invalid or stale.
-        """
+        """Return the channel only if the token is current."""
         with self._lock:
             channel = self._get_channel_unlocked(database, schema, pipe, channel_name)
             if channel is None:
                 return None
 
-            # Verify the token matches the expected format and current sequencer
-            expected_prefix = f"ct_{channel.key}_{channel.client_sequencer}_"
-            if not token.startswith(expected_prefix):
+            if token != channel.continuation_token:
                 return None
 
             return channel
@@ -210,10 +178,7 @@ class ChannelManager:
         row_count: int,
         offset_token: str | None = None,
     ) -> Channel | None:
-        """
-        Record that rows were appended to a channel.
-        Updates counters and generates new continuation token.
-        """
+        """Update counters and issue a new token after a successful batch."""
         with self._lock:
             channel = self._get_channel_unlocked(database, schema, pipe, channel_name)
             if channel is None:
@@ -230,23 +195,13 @@ class ChannelManager:
     def get_bulk_status(
         self, database: str, schema: str, pipe: str, channel_names: list[str]
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-        """Get status for multiple channels in both SDK formats.
-
-        Returns a tuple of:
-        1. List for Java SDK format (channels array)
-        2. Dict for Python SDK format (channel_statuses)
-
-        Note: channel_statuses keys use the ORIGINAL case from channel_names request
-        since the SDK looks up by the key it sent.
-        """
+        """Return the Java SDK status list and the Python SDK status mapping."""
         with self._lock:
             channels_list: list[dict[str, Any]] = []
             channel_statuses: dict[str, dict[str, Any]] = {}
             for name in channel_names:
                 channel = self._get_channel_unlocked(database, schema, pipe, name)
                 if channel:
-                    # Include full status in channels array with channel identification
-                    # Include both field names for SDK compatibility
                     channels_list.append(
                         {
                             "status_code": 0,
@@ -254,7 +209,6 @@ class ChannelManager:
                             "database_name": channel.database_name,
                             "schema_name": channel.schema_name,
                             "pipe_name": channel.pipe_name,
-                            # Both field names for SDK parsing
                             "persisted_offset_token": channel.status.latest_committed_offset_token,
                             "latest_committed_offset_token": channel.status.latest_committed_offset_token,
                             "offset_token": channel.status.latest_committed_offset_token,
@@ -262,6 +216,6 @@ class ChannelManager:
                             "persisted_row_sequencer": channel.row_sequencer,
                         }
                     )
-                    # USE ORIGINAL CASE from channel_names request - SDK looks up by this key!
+                    # The SDK looks up each name using the original request casing.
                     channel_statuses[name] = channel.status.to_dict()
             return channels_list, channel_statuses

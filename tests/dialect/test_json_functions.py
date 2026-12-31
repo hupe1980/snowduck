@@ -49,7 +49,7 @@ def test_get_path_simple(conn):
         )
     """)
     result = cur.fetchone()[0]
-    assert result == "Alice"
+    assert result == '"Alice"'
 
 
 def test_get_path_array_index(conn):
@@ -62,14 +62,14 @@ def test_get_path_array_index(conn):
         )
     """)
     result = cur.fetchone()[0]
-    assert result == "B"
+    assert result == '"B"'
 
 
 def test_json_extract_path_text(conn):
     """Test JSON_EXTRACT_PATH_TEXT for text extraction."""
     cur = conn.cursor()
     cur.execute("""
-        SELECT JSON_EXTRACT_PATH_TEXT('{"a": {"b": "value"}}', 'a', 'b')
+        SELECT JSON_EXTRACT_PATH_TEXT('{"a": {"b": "value"}}', 'a.b')
     """)
     result = cur.fetchone()[0]
     assert result == "value"
@@ -159,10 +159,10 @@ def test_nested_json_operations(conn):
     results = cur.fetchall()
 
     assert len(results) == 2
-    assert results[0][1] == "login"
-    assert results[0][2] == "Alice"
-    assert results[1][1] == "logout"
-    assert results[1][2] == "Bob"
+    assert results[0][1] == '"login"'
+    assert results[0][2] == '"Alice"'
+    assert results[1][1] == '"logout"'
+    assert results[1][2] == '"Bob"'
 
 
 def test_object_construct_drops_nulls(conn):

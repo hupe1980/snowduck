@@ -14,7 +14,7 @@ def test_create_transformation(dialect_context):
     expression = parse_one("CREATE DATABASE foo", read="snowflake")
     transformed_sql = transform_create(expression, context=dialect_context)
     # Unquoted identifiers are uppercased to match Snowflake behavior
-    assert transformed_sql == "ATTACH DATABASE ':memory:' AS FOO"
+    assert transformed_sql == "ATTACH DATABASE ':memory:' AS \"FOO\""
 
 
 def test_describe_transformation(dialect_context):
@@ -144,4 +144,4 @@ def test_transform_copy_into(dialect_context, monkeypatch):
     expression = parse_one("COPY INTO my_table FROM @my_stage", read="snowflake")
     transformed_sql = transform_copy(expression, context=dialect_context)
 
-    assert transformed_sql == "COPY my_table FROM '/tmp/snowduck_stage/my_stage'"
+    assert transformed_sql == "COPY my_table FROM '/tmp/snowduck_stage/MY_STAGE'"

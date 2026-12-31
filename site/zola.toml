@@ -1,0 +1,16 @@
+base_url = "https://hupe1980.github.io/snowduck"
+title = "SnowDuck"
+description = "Run Snowflake SQL locally with DuckDB for Python and dbt tests."
+build_search_index = true
+minify_html = false
+
+[search]
+index_format = "fuse_json"
+include_description = true
+include_content = true
+
+[markdown.highlighting]
+theme = "catppuccin-mocha"
+
+[extra]
+repo = "https://github.com/hupe1980/snowduck"

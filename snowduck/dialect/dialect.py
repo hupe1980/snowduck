@@ -18,8 +18,10 @@ subclassed from Python. Customisation is done by overriding
 """
 
 import logging
+import threading
 from collections import OrderedDict
-from typing import Any
+from functools import partial
+from typing import Any, cast
 
 from sqlglot import exp
 from sqlglot.dialects import DuckDB
@@ -46,6 +48,7 @@ from .preprocess import (
     preprocess_timestamp_literals,
     preprocess_variables,
 )
+from .preprocess.division import lower_division
 from .transforms import (
     transform_alter,
     transform_command,
@@ -53,24 +56,18 @@ from .transforms import (
     transform_create,
     transform_describe,
     transform_drop,
-    transform_set,
     transform_show,
     transform_truncate,
     transform_use,
 )
 
-# Applied in order. Ordering matters in four places: case folding runs first,
-# so it only ever sees identifiers the user wrote and not ones a later rewrite
-# synthesised; date handling must run before `special_expressions`, so string
-# literals are already cast to DATE; `syntax` must run before `functions`, so
-# rewritten nodes are seen by both; and `number_formats` must run before
-# `date_functions`, which would otherwise cast TO_CHAR's numeric argument.
+# Fold only source identifiers. Rewrite dates before special expressions
+# and syntax before functions. Build large formatting templates last so
+# unrelated passes never traverse their internal DuckDB expressions.
 _PREPROCESSORS = (
-    preprocess_case_folding,
     preprocess_variables,
     preprocess_identifier,
     preprocess_info_schema,
-    preprocess_number_formats,
     preprocess_current_schema,
     preprocess_session_info,
     preprocess_system_calls,
@@ -85,6 +82,7 @@ _PREPROCESSORS = (
     preprocess_syntax,
     preprocess_functions,
     preprocess_special_expressions,
+    preprocess_number_formats,
 )
 
 _CacheKey = tuple[
@@ -95,8 +93,8 @@ _CacheKey = tuple[
     "str | None",
     str,
     str,
-    tuple[tuple[str, str], ...],
-    tuple[tuple[str, str], ...],
+    str,
+    str,
 ]
 
 # Whole statements with no DuckDB AST equivalent, rendered as SQL text.
@@ -106,7 +104,6 @@ _STATEMENT_TRANSFORMS: dict[type[exp.Expression], Any] = {
     exp.Describe: transform_describe,
     exp.Use: transform_use,
     exp.Copy: transform_copy,
-    exp.Set: transform_set,
     exp.Command: transform_command,
     exp.Alter: transform_alter,
     exp.Drop: transform_drop,
@@ -143,6 +140,7 @@ def _rendered_quietly(expression: exp.Expression) -> str:
 class Dialect(DuckDB):  # type: ignore[misc]
     """DuckDB, extended with Snowflake semantics and session context."""
 
+    _lock = threading.RLock()
     _SQL_CACHE: "OrderedDict[_CacheKey, str]" = OrderedDict()
     _SQL_CACHE_MAX = 1024
 
@@ -156,20 +154,35 @@ class Dialect(DuckDB):  # type: ignore[misc]
 
     # -- translation --------------------------------------------------------
 
-    def preprocess(self, expression: exp.Expression) -> exp.Expression:
+    def preprocess(
+        self, expression: exp.Expression, *, copy: bool = True
+    ) -> exp.Expression:
         """Apply every Snowflake -> DuckDB AST rewrite, in order."""
+        expression = expression.transform(
+            preprocess_case_folding, context=self._context, copy=copy
+        )
+        expression = lower_division(expression, self._context.ratio_columns)
         for rewrite in _PREPROCESSORS:
-            expression = expression.transform(rewrite, context=self._context)
+            if rewrite in (preprocess_semi_structured, preprocess_date_functions):
+                # Translate nested values before wrapping them in DuckDB calls.
+                expression = cast(
+                    exp.Expression,
+                    exp.replace_tree(
+                        expression,
+                        partial(rewrite, context=self._context),
+                    ),
+                )
+                continue
+            expression = expression.transform(
+                rewrite, context=self._context, copy=False
+            )
         return expression
 
     def generate(
         self, expression: exp.Expression, copy: bool = True, **opts: Any
     ) -> str:
         """Translate a Snowflake expression into DuckDB SQL."""
-        if copy:
-            expression = expression.copy()
-
-        expression = self.preprocess(expression)
+        expression = self.preprocess(expression, copy=copy)
 
         statement_transform = _STATEMENT_TRANSFORMS.get(type(expression))
         if statement_transform is not None:
@@ -181,17 +194,16 @@ class Dialect(DuckDB):  # type: ignore[misc]
 
     @classmethod
     def clear_cache(cls) -> None:
-        cls._SQL_CACHE.clear()
+        with cls._lock:
+            cls._SQL_CACHE.clear()
 
     @classmethod
     def cache_size(cls) -> int:
-        return len(cls._SQL_CACHE)
+        with cls._lock:
+            return len(cls._SQL_CACHE)
 
     @classmethod
     def _cache_key(cls, snowflake_sql: str, context: DialectContext) -> "_CacheKey":
-        # Session parameters and variables are part of the key: SHOW PARAMETERS
-        # and SHOW VARIABLES render their current values straight into the SQL,
-        # so a key without them would serve a stale answer after ALTER SESSION.
         return (
             snowflake_sql,
             context.current_database,
@@ -200,35 +212,40 @@ class Dialect(DuckDB):  # type: ignore[misc]
             context.current_warehouse,
             context.info_schema_manager.account_catalog_name,
             context.info_schema_manager.info_schema_name,
-            tuple(sorted(context.session_parameters.items())),
-            tuple(sorted(context.session_variables.items())),
+            context.session_parameters.get("WEEK_START", "0"),
+            context.session_parameters.get("WEEK_OF_YEAR_POLICY", "0"),
         )
 
     @classmethod
     def sql_with_cache(cls, expression: exp.Expression, dialect: "Dialect") -> str:
+        # SQLGlot renders protected division as IFF. Those generated branches
+        # can share a SQL spelling with user-written expressions.
+        # Reuse only pure selects whose source semantics survive rendering.
+        if not isinstance(expression, exp.Select) or expression.find(
+            exp.Parameter, exp.Placeholder, exp.Div
+        ):
+            return expression.sql(dialect=dialect)
         snowflake_sql = _rendered_quietly(expression)
-
-        # Don't cache queries with variable substitutions (they can change frequently)
-        has_variables = bool(
-            expression.find(exp.Parameter) or expression.find(exp.Placeholder)
-        )
-        if has_variables:
+        upper = snowflake_sql.upper()
+        if any(
+            name in upper
+            for name in (
+                "LAST_QUERY_ID",
+                "CURRENT_SESSION",
+                "CURRENT_TRANSACTION",
+                "SYSTEM$",
+            )
+        ):
             return expression.sql(dialect=dialect)
-
-        # SHOW renders some results as literals read from outside the catalog -
-        # SHOW STAGES lists the stage directory - so its SQL is not a pure
-        # function of the cache key. Rendering it is cheap; caching it is wrong.
-        if isinstance(expression, (exp.Show, exp.Command)):
-            return expression.sql(dialect=dialect)
-
         key = cls._cache_key(snowflake_sql, dialect.context)
-        cached = cls._SQL_CACHE.get(key)
-        if cached is not None:
-            cls._SQL_CACHE.move_to_end(key)
-            return cached
-
+        with cls._lock:
+            cached = cls._SQL_CACHE.get(key)
+            if cached is not None:
+                cls._SQL_CACHE.move_to_end(key)
+                return cached
         sql = expression.sql(dialect=dialect)
-        cls._SQL_CACHE[key] = sql
-        if len(cls._SQL_CACHE) > cls._SQL_CACHE_MAX:
-            cls._SQL_CACHE.popitem(last=False)
+        with cls._lock:
+            cls._SQL_CACHE[key] = sql
+            if len(cls._SQL_CACHE) > cls._SQL_CACHE_MAX:
+                cls._SQL_CACHE.popitem(last=False)
         return sql

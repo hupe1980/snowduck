@@ -22,6 +22,7 @@ import re
 from typing import TYPE_CHECKING, Sequence
 
 from ..helper import load_sql, sql_literal
+from ..storage import stage_root
 from .parser import ResolvedShowRequest
 
 if TYPE_CHECKING:
@@ -104,7 +105,7 @@ SESSION_PARAMETER_DEFAULTS: dict[str, tuple[str, str, str]] = {
         "STRING",
         "Output format for TIMESTAMP_TZ values.",
     ),
-    "TIMEZONE": ("America/Los_Angeles", "STRING", "Time zone for the session."),
+    "TIMEZONE": ("UTC", "STRING", "Time zone for the session."),
     "TIME_INPUT_FORMAT": ("AUTO", "STRING", "Input format for time values."),
     "TIME_OUTPUT_FORMAT": ("HH24:MI:SS", "STRING", "Output format for time values."),
     "TRANSACTION_DEFAULT_ISOLATION_LEVEL": (
@@ -624,12 +625,16 @@ class _ShowBuilder:
 
     def _stages(self) -> str:
         """Stages are directories under ``SNOWDUCK_STAGE_DIR``."""
-        stage_root = os.getenv("SNOWDUCK_STAGE_DIR", "/tmp/snowduck_stage")
+        root = stage_root()
         try:
-            names = sorted(
-                entry
-                for entry in os.listdir(stage_root)
-                if os.path.isdir(os.path.join(stage_root, entry))
+            names = (
+                sorted(
+                    entry.name
+                    for entry in root.iterdir()
+                    if not entry.is_symlink() and entry.is_dir()
+                )
+                if not root.is_symlink()
+                else []
             )
         except OSError:
             names = []
@@ -661,7 +666,7 @@ class _ShowBuilder:
                 sql_literal(name),
                 sql_literal(database),
                 sql_literal(schema),
-                sql_literal(os.path.join(stage_root, name)),
+                sql_literal(str(root / name)),
                 "'N'",
                 "'N'",
                 "'SYSADMIN'",
@@ -727,8 +732,14 @@ class _ShowBuilder:
                 "TO_TIMESTAMP(0)::TIMESTAMPTZ",
                 "TO_TIMESTAMP(0)::TIMESTAMPTZ",
                 sql_literal(name),
-                sql_literal(variables[name]),
-                "'TEXT'",
+                sql_literal(str(variables[name]))
+                if variables[name] is not None
+                else "NULL",
+                sql_literal(
+                    {bool: "BOOLEAN", int: "FIXED", float: "REAL"}.get(
+                        type(variables[name]), "TEXT"
+                    )
+                ),
                 "NULL",
             )
             for name in self._filter_names(sorted(variables))

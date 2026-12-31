@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block main %}
+<main id="main">
+<div class="hero wrap">
+<div><p class="label"><i></i> Open source · Python 3.11+</p>
+<h1>Run Snowflake<br>SQL <em>locally.</em></h1>
+<p class="lead">SnowDuck uses DuckDB to test Python connector code and dbt models on your laptop. No Snowflake account required.</p>
+<div class="actions"><a class="cta" href="{{ get_url(path='@/docs/quickstart.md') }}">Get started <span>→</span></a><a href="#examples">See examples ↓</a></div>
+</div>
+<img fetchpriority="high" src="{{ get_url(path='lake.svg') }}" width="620" height="490" alt="A yellow duck in a red scarf floating on an alpine lake beneath snowy peaks">
+</div>
+<section id="examples" class="band"><div class="wrap split">
+<div><p class="label">Choose a workflow</p><h2>How to use<br>SnowDuck</h2>
+<div class="switches">
+{% for demo in section.extra.examples %}
+<a href="#example-{{ loop.index }}" data-panel="example-{{loop.index}}"><b>0{{ loop.index }}</b><span>{{ demo.title }}<small>{{ demo.text }}</small></span><strong aria-hidden="true">→</strong></a>
+{% endfor %}
+</div></div>
+<div class="panels">{% for demo in section.extra.examples %}
+<article class="panel" id="example-{{loop.index}}">
+<div class="filename"><span></span>{{ demo.file }}</div>
+{{ demo.code | markdown | safe }}
+<div class="result"><span>✓</span> {{ demo.output }}</div>
+<a href="{{ get_url(path=demo.link) }}">{{ demo.more }} →</a>
+</article>{% endfor %}</div>
+</div></section>
+<section class="wrap answers">
+<p class="label">Common questions</p><h2>What runs locally?</h2>
+<div class="cols">
+{% for question in section.extra.questions %}
+<article><h3>{{ question.title }}</h3><p>{{ question.answer }}</p><a href="{{ get_url(path=question.link) }}">{{ question.more }} →</a></article>
+{% endfor %}
+</div>
+</section>
+</main>
+{% endblock %}

@@ -1,15 +1,22 @@
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import TracebackType
 from typing import Any, Iterable, Self
+from uuid import uuid4
 
+import duckdb
 import snowflake.connector
-import sqlglot
 from duckdb import DuckDBPyConnection
 from snowflake.connector.cursor import DictCursor, SnowflakeCursor
-from sqlglot import exp
 
+from ..dialect.preprocess.dates import validate_zone
 from ..info_schema import InfoSchemaManager
-from .cursor import Cursor
+from .cursor import Cursor, _parse_snowflake
+
+SESSION_SETTINGS = frozenset(
+    {"AUTOCOMMIT", "WEEK_START", "WEEK_OF_YEAR_POLICY", "TIMEZONE", "QUERY_TAG"}
+)
 
 
 class Connection:
@@ -27,49 +34,59 @@ class Connection:
     ) -> None:
         self._duck_conn = duck_conn
         self._info_schema_manager = info_schema_manager
-        # Every cursor of this session shares one DuckDB connection so that a
-        # transaction spans the session, as it does in Snowflake. That makes
-        # the connection shared mutable state, so statement execution is
-        # serialised here - re-entrant because a statement may run nested
-        # helper queries while translating.
+        # Translation can run nested catalog queries on the same session.
         self._lock = threading.RLock()
         self._is_closed = False
-        self._owns_duck_conn = (
-            owns_duck_conn  # If True, we close the DuckDB conn on close()
-        )
+        self._owner: Any = None
+        self.session_id = uuid4().int >> 65
+        self.transaction_id: int | None = None
+        self.rollback_only = False
+        self.query_ids: list[str] = []
+        self.temporary: dict[str, tuple[str, str]] = {}
+        self.initial_temporary: dict[str, tuple[str, str]] = {}
+        self._owns_duck_conn = owns_duck_conn
         self._database: str | None = None
         self._schema: str | None = None
         self._role: str | None = None
         self._warehouse: str | None = None
-        self._session_variables: dict[
-            str, str
-        ] = {}  # Session variables (SET var = value)
+        self._session_variables: dict[str, Any] = {}
         # Session parameters (ALTER SESSION SET <param> = <value>), keyed upper
         # case. SHOW PARAMETERS reads these back, which is how dbt saves and
         # restores query_tag around a materialization.
         self._session_parameters: dict[str, str] = {}
+        self._default_timezone: str = kwargs.get("default_timezone", "UTC")
+        if self._default_timezone != "UTC":
+            self._session_parameters["TIMEZONE"] = self._default_timezone
 
+        parameters = kwargs.get("session_parameters")
+        if parameters is not None and not isinstance(parameters, dict):
+            raise ValueError("session_parameters must be a mapping")
+        settings: dict[str, str | None] = {
+            str(k).upper(): str(v)
+            for k, v in (parameters or {}).items()
+            if str(k).upper() in SESSION_SETTINGS
+        }
+        mode = kwargs.get("autocommit")
+        if mode is not None:
+            if not isinstance(mode, bool):
+                raise ValueError("autocommit must be True, False or None")
+            settings["AUTOCOMMIT"] = str(mode)
+        if kwargs.get("timezone") is not None:
+            settings["TIMEZONE"] = str(kwargs["timezone"])
+        self.apply_settings(settings)
+
+        self.use_role(role or "SYSADMIN")
+        self.use_warehouse(warehouse or "DEFAULT_WAREHOUSE")
         if database:
-            self.use_database(database)
-        if schema:
-            self.use_schema(schema)
-
-        if role or kwargs.get("role"):
-            self.use_role(role or kwargs.get("role"))
-        else:
-            self.use_role("SYSADMIN")
-
-        if warehouse or kwargs.get("warehouse"):
-            self.use_warehouse(warehouse or kwargs.get("warehouse"))
-        else:
-            self.use_warehouse("DEFAULT_WAREHOUSE")
-
-        if self._database:
-            self._info_schema_manager.create_database_information_schema(
-                database=self._database,
-                schema=self._schema,
+            self._database = database.upper()
+            self._schema = (schema or "PUBLIC").upper()
+            if self._schema == "INFORMATION_SCHEMA":
+                self._schema = info_schema_manager.info_schema_name
+            info_schema_manager.create_database_information_schema(
+                database=self._database, schema=self._schema
             )
-            self._set_duckdb_schema()
+        elif schema:
+            self.use_schema(schema)
 
         self._paramstyle = kwargs.get("paramstyle", snowflake.connector.paramstyle)
 
@@ -82,11 +99,50 @@ class Connection:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Close the connection when exiting context manager."""
-        self.close()
+        try:
+            if (
+                not self._is_closed
+                and not self.autocommit_enabled
+                and self.in_transaction
+            ):
+                if exc_type is None:
+                    self.commit()
+                else:
+                    self.rollback()
+        finally:
+            self.close()
 
-    def autocommit(self, _mode: bool) -> None:
-        pass
+    @property
+    def autocommit_enabled(self) -> bool:
+        return self._session_parameters.get("AUTOCOMMIT", "true") == "true"
+
+    def autocommit(self, mode: bool) -> None:
+        if not isinstance(mode, bool):
+            raise snowflake.connector.errors.ProgrammingError(
+                msg="autocommit requires True or False", errno=251005
+            )
+        self.cursor().execute(f"ALTER SESSION SET AUTOCOMMIT={mode}")
+
+    def record_begin(self) -> None:
+        self.transaction_id = uuid4().int >> 65
+        self.initial_temporary = self.temporary.copy()
+
+    def begin_write(self) -> None:
+        if not self.autocommit_enabled and not self.in_transaction:
+            self._duck_conn.begin()
+            self.record_begin()
+
+    def check_commit(self) -> None:
+        # DuckDB accepts COMMIT on an aborted transaction as a silent rollback.
+        if self.in_transaction:
+            try:
+                self._duck_conn.execute("SELECT 1")
+            except duckdb.TransactionException:
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="Transaction aborted. Issue ROLLBACK before continuing.",
+                    errno=1003,
+                    sqlstate="25P02",
+                ) from None
 
     @property
     def lock(self) -> "threading.RLock":
@@ -96,11 +152,16 @@ class Connection:
     @property
     def last_query_id(self) -> str | None:
         """Id of the most recent statement run on this session."""
-        return getattr(self, "_last_query_id", None)
+        return self.query_ids[-1] if self.query_ids else None
 
     @last_query_id.setter
     def last_query_id(self, value: str | None) -> None:
-        self._last_query_id = value
+        if value is not None:
+            self.query_ids.append(value)
+
+    @property
+    def in_transaction(self) -> bool:
+        return self.transaction_id is not None
 
     def cursor(self, cursor_class: type[SnowflakeCursor] = SnowflakeCursor) -> Cursor:
         """
@@ -132,18 +193,10 @@ class Connection:
         Executes a string of SQL statements, optionally removing comments.
         Returns an iterable of Cursor objects if return_cursors is True.
         """
-        # Parse the SQL text into individual statements
-        statements = sqlglot.parse(sql_text, read="snowflake")
-
-        # Filter out comments or semicolon-only statements
-        filtered_statements = [
-            stmt for stmt in statements if stmt and not isinstance(stmt, exp.Semicolon)
-        ]
-
-        # Execute each statement and collect cursors
+        statements = _parse_snowflake(sql_text)
         cursors = [
             self.cursor(cursor_class).execute(stmt.sql(dialect="snowflake"))
-            for stmt in filtered_statements
+            for stmt in statements
         ]
 
         return cursors if return_cursors else []
@@ -158,18 +211,46 @@ class Connection:
             table=table,
         )
 
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """Join a caller transaction or own the complete unit of work."""
+        with self.lock:
+            if self.in_transaction:
+                # A non-aborting binder error can follow a successful DELETE
+                # or RENAME. The outer transaction owns the only rollback.
+                try:
+                    yield
+                except BaseException:
+                    self.rollback_only = True
+                    raise
+                return
+            self._duck_conn.begin()
+            try:
+                yield
+                self._duck_conn.commit()
+            except BaseException:
+                try:
+                    self._duck_conn.rollback()
+                except Exception:
+                    pass  # Commit may already have rolled back the transaction.
+                raise
+
+    def commit(self) -> None:
+        self.cursor().execute("COMMIT")
+
     def rollback(self) -> None:
         self.cursor().execute("ROLLBACK")
 
     def close(self) -> None:
-        """
-        Closes the connection.
-        Note: Only closes the underlying DuckDB connection if this Connection owns it.
-        Shared connections (from Connector) are not closed here.
-        """
-        if self._owns_duck_conn and self._duck_conn:
-            self._duck_conn.close()
-        self._is_closed = True
+        with self.lock:
+            if self._is_closed:
+                return
+            self._is_closed = True
+            self.transaction_id = None
+            if self._owns_duck_conn:
+                self._duck_conn.close()
+            if self._owner is not None:
+                self._owner.close()
 
     def is_closed(self) -> bool:
         return self._is_closed
@@ -199,12 +280,17 @@ class Connection:
 
     def use_schema(self, schema: str) -> None:
         """Sets the current schema."""
+        previous = self._schema
         self._schema = (
             self._info_schema_manager.info_schema_name
             if schema.upper() == "INFORMATION_SCHEMA"
             else schema.upper()
         )
-        self._set_duckdb_schema()
+        try:
+            self._set_duckdb_schema()
+        except Exception:
+            self._schema = previous
+            raise
 
     @property
     def role(self) -> str | None:
@@ -226,22 +312,50 @@ class Connection:
         if not self._database:
             return
         schema = self._schema or "MAIN"
-        try:
-            self._duck_conn.execute(f"SET schema='{self._database}.{schema}'")
-        except Exception:
-            # Database/schema may not be attached/created yet.
-            return
+        if not schema.isidentifier():
+            raise ValueError(f"Invalid schema name: {schema}")
+        self._duck_conn.execute("SET schema = ?", [f"{self._database}.{schema}"])
 
     @property
     def session_parameters(self) -> dict[str, str]:
         """Session parameters set with ALTER SESSION, keyed upper case."""
         return self._session_parameters
 
-    def set_session_parameter(self, name: str, value: str) -> None:
-        self._session_parameters[name.upper()] = value
+    @property
+    def timezone(self) -> str:
+        return self._session_parameters.get("TIMEZONE", self._default_timezone)
 
-    def unset_session_parameter(self, name: str) -> None:
-        self._session_parameters.pop(name.upper(), None)
+    def apply_settings(self, changes: dict[str, str | None]) -> None:
+        """Validate the whole request before crossing a transaction boundary."""
+        for name, value in changes.items():
+            if value is None:
+                continue
+            if name in ("WEEK_START", "WEEK_OF_YEAR_POLICY"):
+                limit = 7 if name == "WEEK_START" else 1
+                if len(value) != 1 or not "0" <= value <= str(limit):
+                    raise ValueError(f"{name} must be an integer from 0 to {limit}")
+            if name == "AUTOCOMMIT":
+                if value.lower() not in ("true", "false"):
+                    raise ValueError("AUTOCOMMIT requires TRUE or FALSE")
+                changes[name] = value.lower()
+
+        if "TIMEZONE" in changes:
+            zone = changes["TIMEZONE"]
+            if zone is None:
+                zone = self._default_timezone
+            validate_zone(zone)
+            if "AUTOCOMMIT" in changes:
+                self.check_commit()
+            self._duck_conn.execute("SET TimeZone = ?", [zone])
+            if zone != "UTC" or self._default_timezone != "UTC":
+                changes["TIMEZONE"] = zone
+        if "AUTOCOMMIT" in changes and self.in_transaction:
+            self.commit()
+        for name, value in changes.items():
+            if value is None:
+                self._session_parameters.pop(name, None)
+            else:
+                self._session_parameters[name] = value
 
     @property
     def paramstyle(self) -> str:

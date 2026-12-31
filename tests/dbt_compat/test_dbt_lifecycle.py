@@ -54,11 +54,7 @@ def test_insert_overwrite_from_a_query(cur):
 
 
 def test_qualified_temporary_relations(cur):
-    """dbt stages incremental models as `create ... temporary view <db>.<schema>.<n>`.
-
-    DuckDB keeps temporary objects in its own `temp` catalog and rejects any
-    other qualification, so TEMPORARY is dropped when a name is qualified.
-    """
+    """dbt stages incremental models using fully qualified temporary names."""
     cur.execute("CREATE TABLE src_t (a INT)")
     cur.execute("INSERT INTO src_t VALUES (1)")
 

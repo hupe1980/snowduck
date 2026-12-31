@@ -2,55 +2,21 @@ import hashlib
 import os
 import re
 import shutil
+import tempfile
+from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 import sqlglot
 from sqlglot import exp
 
 from ..helper import sql_literal
 from ..show import build_show_sql, parse_show
+from ..storage import stage_path as resolve_stage
 from .context import DialectContext
 
 # A statement Snowflake accepts that has no local effect.
 SQL_NOOP = "SELECT 'Statement executed successfully.' AS status"
-
-
-def transform_set(expression: exp.Expression, context: DialectContext) -> str:
-    """
-    Transform SET variable = value into context storage.
-
-    Snowflake: SET my_var = 'hello'
-    Action: Store in context.session_variables, return success message
-    """
-    if isinstance(expression, exp.Set):
-        for set_item in expression.expressions:
-            if isinstance(set_item, exp.SetItem):
-                # Extract variable name and value
-                if isinstance(set_item.this, exp.EQ):
-                    var_node = set_item.this.this
-                    val_node = set_item.this.expression
-
-                    if isinstance(var_node, exp.Column):
-                        var_name = var_node.name.upper()
-                    elif isinstance(var_node, exp.Identifier):
-                        var_name = var_node.this.upper()
-                    else:
-                        continue
-
-                    # Get the literal value
-                    if isinstance(val_node, exp.Literal):
-                        var_value = val_node.this
-                    else:
-                        # For non-literal values, convert to SQL string
-                        var_value = val_node.sql(dialect="duckdb")
-
-                    # Store in context
-                    context.session_variables[var_name] = var_value
-
-        # Return a dummy SELECT to satisfy the execute
-        return "SELECT 'Statement executed successfully.' AS status"
-
-    return ""
 
 
 def transform_function(expression: exp.Create, context: DialectContext) -> str:
@@ -167,11 +133,6 @@ def transform_clone(
     )
 
 
-def stage_root() -> str:
-    """The directory PUT, COPY INTO and the stage commands share."""
-    return os.getenv("SNOWDUCK_STAGE_DIR", "/tmp/snowduck_stage")
-
-
 def transform_drop(expression: exp.Drop, context: DialectContext) -> str:
     """DROP for object kinds DuckDB does not have."""
     if str(expression.args.get("kind")).upper() == "STAGE":
@@ -179,20 +140,29 @@ def transform_drop(expression: exp.Drop, context: DialectContext) -> str:
     return expression.sql(dialect="duckdb")
 
 
+def _stage_name(expression: exp.Expression) -> str:
+    table = expression.find(exp.Table)
+    if (
+        table is None
+        or table.db
+        or table.catalog
+        or not isinstance(table.this, exp.Identifier)
+    ):
+        raise ValueError("Use one unqualified local stage name.")
+    return table.name if table.this.quoted else table.name.upper()
+
+
 def transform_drop_stage(expression: exp.Drop, context: DialectContext) -> str:
-    """DROP STAGE removes the local directory CREATE STAGE made."""
-    ident = expression.find(exp.Identifier)
-    name = (ident.this if ident.quoted else ident.this.upper()) if ident else ""
-    if name:
-        shutil.rmtree(os.path.join(stage_root(), name), ignore_errors=True)
+    name = _stage_name(expression)
+    folder = resolve_stage(name)
+    if folder.exists():
+        shutil.rmtree(folder)
     return f"SELECT '{name} successfully dropped.' AS status"
 
 
 def transform_stage(expression: exp.Create, context: DialectContext) -> str:
-    """CREATE STAGE makes the local directory that PUT and COPY INTO use."""
-    ident = expression.find(exp.Identifier)
-    name = (ident.this if ident.quoted else ident.this.upper()) if ident else "STAGE"
-    os.makedirs(os.path.join(stage_root(), name), exist_ok=True)
+    name = _stage_name(expression)
+    resolve_stage(name).mkdir(parents=True, exist_ok=True)
     return f"SELECT 'Stage area {name} successfully created.' AS status"
 
 
@@ -306,7 +276,7 @@ def transform_create(expression: exp.Create, context: DialectContext) -> str:
         db_file = context.info_schema_manager.database_path(db_name)
         if_not_exists = "IF NOT EXISTS " if expression.args.get("exists") else ""
 
-        return f"ATTACH {if_not_exists}DATABASE '{db_file}' AS {db_name}"
+        return f'ATTACH {if_not_exists}DATABASE {sql_literal(db_file)} AS "{db_name}"'
 
     if kind in ("TABLE", "VIEW"):
         _normalise_relation_properties(expression)
@@ -329,14 +299,7 @@ def transform_create(expression: exp.Create, context: DialectContext) -> str:
     return expression.sql(dialect="duckdb")
 
 
-#: Snowflake relation properties DuckDB has no equivalent for. TRANSIENT only
-#: removes Fail-safe, which SnowDuck does not have either; SECURE and
-#: MATERIALIZED are recorded in the catalog (see `secure_relations` and
-#: `is_materialized`) rather than changing how the relation is built; TEMPORARY
-#: is dropped only when the relation is qualified, because DuckDB puts
-#: temporary objects in its own `temp` catalog and rejects any other
-#: qualification - and dbt creates its incremental staging relations as
-#: `create or replace temporary view <db>.<schema>.<name>__dbt_tmp`.
+# DuckDB uses ordinary tables and views for these Snowflake properties.
 _DROPPED_RELATION_PROPERTIES = (
     exp.TransientProperty,
     exp.SecureProperty,
@@ -421,16 +384,10 @@ def _normalise_relation_properties(expression: exp.Create) -> None:
     if properties is None:
         return
 
-    target = expression.this
-    if isinstance(target, exp.Schema):
-        target = target.this
-    qualified = isinstance(target, exp.Table) and bool(target.db or target.catalog)
-
     kept = [
         prop
         for prop in properties.expressions
         if not isinstance(prop, _DROPPED_RELATION_PROPERTIES)
-        and not (qualified and isinstance(prop, exp.TemporaryProperty))
     ]
     if len(kept) == len(properties.expressions):
         return
@@ -549,14 +506,15 @@ def _swap_tables(expression: exp.Alter, action: exp.SwapTable) -> str:
     # The temporary name lives in the same schema as the left-hand table so the
     # renames stay within one catalog.
     staging = left.copy()
-    staging.set("this", exp.to_identifier(f"_snowduck_swap_{left.name}"))
+    staging.set("this", exp.to_identifier(f"_snowduck_swap_{uuid4().hex}"))
     staging_sql = staging.sql(dialect="duckdb")
     bare_staging = staging.name
-    bare_right = right.name
+    bare_right = right.this.sql(dialect="duckdb")
+    bare_left = left.this.sql(dialect="duckdb")
 
     return (
         f"ALTER TABLE {left_sql} RENAME TO {bare_staging}; "
-        f"ALTER TABLE {right_sql} RENAME TO {left.name}; "
+        f"ALTER TABLE {right_sql} RENAME TO {bare_left}; "
         f"ALTER TABLE {staging_sql} RENAME TO {bare_right}"
     )
 
@@ -658,7 +616,7 @@ def claims_command(expression: exp.Command) -> bool:
         return True
     text = expression.sql(dialect="snowflake")
     keyword = text.split(None, 1)[0].upper() if text else ""
-    if keyword in ("UNSET", "LIST", "LS", "REMOVE", "RM"):
+    if keyword in ("PUT", "UNSET", "LIST", "LS", "REMOVE", "RM"):
         return True
     return keyword == "ALTER" and _multi_column_comment(text) is not None
 
@@ -746,35 +704,82 @@ def _comment_text(literal: str) -> str:
     return literal[1:-1].replace("''", "'")
 
 
-_STAGE_REF = re.compile(r"@(?P<stage>[^/\s]+)(?:/(?P<path>\S*))?", re.IGNORECASE)
+_STAGE_REF = re.compile(
+    r'(?:LIST|LS|REMOVE|RM|PUT|COPY)\s+@(?P<stage>"[\w.$-]+"|[\w$-]+)(?:/(?P<path>[^\s;,@"]*))?',
+    re.IGNORECASE,
+)
 
 
-def _stage_location(text: str) -> tuple[str, str] | None:
-    match = _STAGE_REF.search(text)
+def _stage_location(text: str) -> tuple[str, str]:
+    # A partial match can silently turn a filtered REMOVE into a recursive delete.
+    match = _STAGE_REF.fullmatch(text.strip())
     if not match:
-        return None
-    stage = match.group("stage").strip('"').upper()
+        raise ValueError(
+            "Expected one exact stage path. PATTERN is unsupported. "
+            "List files and select an exact path."
+        )
+    name = match.group("stage")
+    stage = name[1:-1] if name.startswith('"') else name.upper()
     return stage, (match.group("path") or "")
+
+
+def put_file(statement: exp.Expression) -> None:
+    """Publish a complete file and preserve any previous copy on failure."""
+    if not isinstance(statement, exp.Put) or not statement.this.name.startswith(
+        "file://"
+    ):
+        raise ValueError("Expected PUT file://path @stage")
+    stage, prefix = _stage_location(f"PUT {statement.args['target'].name}")
+    source = Path(statement.this.name.removeprefix("file://"))
+    options = statement.args.get("properties")
+    overwrite = False
+    for option in options.expressions if options else ():
+        key = option.name.upper()
+        value = option.args.get("value")
+        if key == "OVERWRITE" and isinstance(value, exp.Boolean):
+            overwrite = bool(value.this)
+        elif key != "AUTO_COMPRESS" or not isinstance(value, exp.Boolean) or value.this:
+            raise ValueError(
+                "Local PUT supports OVERWRITE and AUTO_COMPRESS=FALSE only."
+            )
+    if not source.is_file() or source.is_symlink():
+        raise ValueError("PUT requires an existing regular file")
+    dest = resolve_stage(
+        stage, "/".join(filter(None, (prefix.rstrip("/"), source.name)))
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        copy = Path(tmp) / "upload"
+        shutil.copyfile(source, copy)
+        if overwrite:
+            copy.replace(dest)
+        else:
+            try:
+                os.link(copy, dest)
+            except FileExistsError:
+                raise ValueError(
+                    "File already staged. Use OVERWRITE=TRUE to replace it."
+                ) from None
 
 
 def _list_stage(text: str) -> str:
     """`LIST @stage` -> the files PUT has placed there."""
-    location = _stage_location(text)
-    if location is None:
-        return SQL_NOOP
-    stage, prefix = location
-    directory = os.path.join(stage_root(), stage)
+    stage, prefix = _stage_location(text)
+    directory = resolve_stage(stage)
+    resolve_stage(stage, prefix)
 
     rows = []
     for root, _dirs, files in os.walk(directory):
         for filename in sorted(files):
             full = os.path.join(root, filename)
+            if os.path.islink(full):
+                continue
             relative = os.path.relpath(full, directory)
             if prefix and not relative.startswith(prefix):
                 continue
             size = os.path.getsize(full)
             rows.append(
-                f"(  '{stage}/{relative}', {size}, "
+                f"({sql_literal(stage + '/' + relative)}, {size}, "
                 f"'{_file_md5(full)}', TO_TIMESTAMP(0)::TIMESTAMPTZ)"
             )
 
@@ -797,24 +802,17 @@ def _file_md5(path: str) -> str:
 
 def _remove_stage_file(text: str) -> str:
     """`REMOVE @stage/path` -> delete the staged file or directory."""
-    location = _stage_location(text)
-    if location is None:
-        return SQL_NOOP
-    stage, path = location
-    target = (
-        os.path.join(stage_root(), stage, path)
-        if path
-        else os.path.join(stage_root(), stage)
-    )
+    stage, path = _stage_location(text)
+    target = resolve_stage(stage, path)
     removed = 0
     if os.path.isdir(target):
         removed = sum(len(files) for _root, _dirs, files in os.walk(target))
-        shutil.rmtree(target, ignore_errors=True)
+        shutil.rmtree(target)
     elif os.path.exists(target):
         os.remove(target)
         removed = 1
     return (
-        f"SELECT '{stage}/{path}' AS name, "
+        f"SELECT {sql_literal(stage + '/' + path)} AS name, "
         f"'{'removed' if removed else 'not found'}' AS result"
     )
 
@@ -899,7 +897,8 @@ def transform_copy(expression: exp.Copy, context: DialectContext) -> str:
     if not stage_path:
         return expression.sql(dialect="duckdb")
 
-    local_stage = os.getenv("SNOWDUCK_STAGE_DIR", "/tmp/snowduck_stage")
-    source_path = f"{local_stage}/{stage_path}"
-
-    return f"COPY {table_sql} FROM '{source_path}'"
+    if len(files) != 1 or expression.args.get("params"):
+        raise ValueError("Local COPY requires one exact staged file without options.")
+    stage, suffix = _stage_location(f"COPY @{stage_path}")
+    source_path = resolve_stage(stage, suffix)
+    return f"COPY {table_sql} FROM {sql_literal(str(source_path))}"

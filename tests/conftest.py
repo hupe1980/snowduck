@@ -15,7 +15,7 @@ from snowduck.info_schema import InfoSchemaManager
 try:
     import uvicorn
 
-    from snowduck.server import app
+    from snowduck.server import create_app
 
     HAS_SERVER_DEPS = True
 except ImportError:
@@ -68,7 +68,7 @@ def server(unused_tcp_port_factory: Callable[[], int]) -> Iterator[dict]:
         pytest.skip("Server dependencies (uvicorn, starlette) not installed")
 
     port = unused_tcp_port_factory()
-    config = uvicorn.Config(app, port=port, log_level="error")
+    config = uvicorn.Config(create_app(), port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, name="Server", daemon=True)
 
@@ -76,6 +76,8 @@ def server(unused_tcp_port_factory: Callable[[], int]) -> Iterator[dict]:
 
     # Wait until the server is fully started
     while not server.started:
+        if not thread.is_alive():
+            pytest.fail("The test server stopped during startup")
         sleep(0.1)
 
     # Provide connection details

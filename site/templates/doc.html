@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block main %}
+<main id="main" class="wrap layout">
+<aside><details open><summary>Documentation</summary><nav aria-label="Guides">
+<a href="{{ docs.permalink }}" {% if current_url == docs.permalink %}aria-current="page"{% endif %}>Overview</a>
+{% for guide in docs.pages %}{% if guide.extra.group %}<b>{{ guide.extra.group }}</b>{% endif %}
+<a href="{{ guide.permalink }}" {% if current_url == guide.permalink %}aria-current="page"{% endif %}>{{ guide.extra.label }}</a>
+{% endfor %}
+</nav></details></aside>
+<article class="prose">
+<div class="crumb"><a href="{{ docs.permalink }}">Docs</a> / {{ item.extra.label }}</div>
+<h1>{{ item.title }}</h1>
+{{ item.content | safe }}
+{% if not page %}<div class="guide-list">{% for guide in docs.pages %}<a href="{{ guide.permalink }}">{{ guide.extra.label }} →<small>{{guide.description}}</small></a>{% endfor %}</div>{% endif %}
+<nav class="pager" aria-label="More guides">
+{% if page %}{% if page.lower %}<a href="{{ page.lower.permalink }}">← {{ page.lower.extra.label }}</a>{% endif %}
+{% if page.higher %}<a href="{{ page.higher.permalink }}">{{ page.higher.extra.label }} →</a>{% endif %}{% endif %}
+</nav>
+<a class="edit" href="{{ config.extra.repo }}/edit/main/site/content/{{ item.relative_path }}">Edit this page on GitHub ↗</a>
+</article>
+{% if item.toc %}<nav class="toc" aria-label="On this page"><b>On this page</b>{% for h in item.toc %}<a href="#{{ h.id }}">{{ h.title }}</a>{% endfor %}</nav>{% endif %}
+</main>
+{% endblock %}
